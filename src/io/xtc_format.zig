@@ -39,6 +39,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const native_endian = @import("builtin").cpu.arch.endian();
+const Source = @import("source.zig").Source;
 
 pub const XtcError = error{
     FileNotFound,
@@ -150,7 +151,10 @@ fn sizeofints(num_of_ints: usize, sizes: []const u32) u32 {
 /// buf[0] = byte counter, buf[1] = lastbits, buf[2] = lastbyte
 fn decodebits(buf: []i32, num_of_bits_arg: u32) i32 {
     var num_of_bits = num_of_bits_arg;
-    const cbuf: [*]u8 = @ptrCast(@alignCast(buf.ptr + 3));
+    // Damaged input can ask for more bits than there are; past the end of
+    // the buffer the stream reads as zeros, and the caller notices the
+    // overrun from the byte counter.
+    const cbuf: []const u8 = std.mem.sliceAsBytes(buf[3..]);
 
     var cnt: usize = @intCast(@as(u32, @bitCast(buf[0])));
     var lastbits: u32 = @bitCast(buf[1]);
@@ -163,7 +167,7 @@ fn decodebits(buf: []i32, num_of_bits_arg: u32) i32 {
 
     var num: u32 = 0;
     while (num_of_bits >= 8) {
-        lastbyte = (lastbyte << 8) | cbuf[cnt];
+        lastbyte = (lastbyte << 8) | (if (cnt < cbuf.len) cbuf[cnt] else 0);
         cnt += 1;
         const shift_r: u5 = @intCast(lastbits & 31);
         const shift_l: u5 = @intCast((num_of_bits - 8) & 31);
@@ -173,7 +177,7 @@ fn decodebits(buf: []i32, num_of_bits_arg: u32) i32 {
     if (num_of_bits > 0) {
         if (lastbits < num_of_bits) {
             lastbits += 8;
-            lastbyte = (lastbyte << 8) | cbuf[cnt];
+            lastbyte = (lastbyte << 8) | (if (cnt < cbuf.len) cbuf[cnt] else 0);
             cnt += 1;
         }
         lastbits -= num_of_bits;
@@ -191,7 +195,9 @@ fn decodebits(buf: []i32, num_of_bits_arg: u32) i32 {
 
 /// Decode multiple packed integers from the compressed buffer.
 fn decodeints(buf: []i32, num_of_ints: usize, num_of_bits_arg: u32, sizes: []const u32, nums: []i32) void {
-    var bytes: [32]i32 = undefined;
+    // Unsigned throughout, as in xdrfile: an intermediate value can use all
+    // 32 bits when a size is close to 2^24.
+    var bytes: [32]u32 = undefined;
     bytes[1] = 0;
     bytes[2] = 0;
     bytes[3] = 0;
@@ -199,30 +205,29 @@ fn decodeints(buf: []i32, num_of_ints: usize, num_of_bits_arg: u32, sizes: []con
     var num_of_bytes: usize = 0;
     var num_of_bits = num_of_bits_arg;
     while (num_of_bits > 8) {
-        bytes[num_of_bytes] = decodebits(buf, 8);
+        bytes[num_of_bytes] = @bitCast(decodebits(buf, 8));
         num_of_bytes += 1;
         num_of_bits -= 8;
     }
     if (num_of_bits > 0) {
-        bytes[num_of_bytes] = decodebits(buf, num_of_bits);
+        bytes[num_of_bytes] = @bitCast(decodebits(buf, num_of_bits));
         num_of_bytes += 1;
     }
 
     var i = num_of_ints - 1;
     while (i > 0) : (i -= 1) {
-        var num: i32 = 0;
+        var num: u32 = 0;
         var j = num_of_bytes;
         while (j > 0) {
             j -= 1;
             num = (num << 8) | bytes[j];
-            const size_i: i32 = @intCast(sizes[i]);
-            const p = @divTrunc(num, size_i);
+            const p = num / sizes[i];
             bytes[j] = p;
-            num = num - p * size_i;
+            num = num - p * sizes[i];
         }
-        nums[i] = num;
+        nums[i] = @bitCast(num);
     }
-    nums[0] = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24);
+    nums[0] = @bitCast(bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24));
 }
 
 /// Encode `num` using `num_of_bits` bits into the compressed buffer.
@@ -303,10 +308,7 @@ fn encodeints(buf: []i32, num_of_ints: usize, num_of_bits: u32, sizes: []const u
 
 /// XTC file reader
 pub const XtcReader = struct {
-    io_handle: std.Io,
-    file: std.Io.File,
-    reader: std.Io.File.Reader,
-    read_buf: *[READ_BUF_SIZE]u8,
+    source: Source,
     allocator: Allocator,
     natoms: i32,
     // buf1: integer coordinate buffer for decompression (thiscoord storage)
@@ -317,23 +319,29 @@ pub const XtcReader = struct {
     const Self = @This();
 
     pub fn open(io_handle: std.Io, allocator: Allocator, path: []const u8) !Self {
-        const file = std.Io.Dir.cwd().openFile(io_handle, path, .{ .allow_directory = false }) catch |err| return mapOpenError(err);
-        errdefer file.close(io_handle);
+        const source = Source.openFile(io_handle, allocator, path, .{ .allow_directory = false }, READ_BUF_SIZE) catch |err| switch (err) {
+            error.OutOfMemory => return XtcError.OutOfMemory,
+            else => |e| return mapOpenError(e),
+        };
+        return init(allocator, source);
+    }
 
-        const read_buf = allocator.create([READ_BUF_SIZE]u8) catch return XtcError.OutOfMemory;
-        errdefer allocator.destroy(read_buf);
+    /// Read an XTC file that is already in memory. `bytes` must outlive the
+    /// reader; nothing is copied.
+    pub fn fromBytes(allocator: Allocator, bytes: []const u8) !Self {
+        return init(allocator, Source.fromBytes(bytes));
+    }
 
+    /// Takes ownership of `source`, closing it on failure.
+    fn init(allocator: Allocator, source: Source) !Self {
         var self = Self{
-            .io_handle = io_handle,
-            .file = file,
-            .reader = undefined,
-            .read_buf = read_buf,
+            .source = source,
             .allocator = allocator,
             .natoms = 0,
             .buf1 = &[_]i32{},
             .buf2 = &[_]i32{},
         };
-        self.reader = file.reader(io_handle, read_buf);
+        errdefer self.source.close(allocator);
 
         // Read first frame header to get natoms
         const magic = self.readInt() catch return XtcError.ReadError;
@@ -341,9 +349,15 @@ pub const XtcReader = struct {
 
         self.natoms = self.readInt() catch return XtcError.ReadError;
         if (self.natoms <= 0) return XtcError.InvalidAtomCount;
+        // Even the tightest compression spends more than a byte on an atom,
+        // so a count beyond the size of the data is a damaged header. This
+        // keeps such a header from asking for gigabytes of buffers.
+        if (self.source.size()) |size| {
+            if (@as(u64, @intCast(self.natoms)) > size) return XtcError.InvalidAtomCount;
+        }
 
         // Rewind: we consumed the first header just to learn natoms; replay from byte 0.
-        self.reader.seekTo(0) catch return XtcError.ReadError;
+        self.source.seekTo(0) catch return XtcError.ReadError;
 
         // Allocate decompression buffers
         const natoms_u: usize = @intCast(self.natoms);
@@ -360,8 +374,7 @@ pub const XtcReader = struct {
     pub fn close(self: *Self) void {
         self.allocator.free(self.buf1);
         self.allocator.free(self.buf2);
-        self.allocator.destroy(self.read_buf);
-        self.file.close(self.io_handle);
+        self.source.close(self.allocator);
     }
 
     pub fn getNumAtoms(self: *const Self) i32 {
@@ -419,7 +432,7 @@ pub const XtcReader = struct {
     // ============================================
 
     inline fn io(self: *Self) *std.Io.Reader {
-        return &self.reader.interface;
+        return self.source.interface();
     }
 
     fn mapIoError(err: std.Io.Reader.Error) XtcError {
@@ -497,9 +510,11 @@ pub const XtcReader = struct {
 
         var sizeint: [3]u32 = undefined;
         var bitsizeint: [3]u32 = .{ 0, 0, 0 };
-        sizeint[0] = @intCast(maxint[0] - minint[0] + 1);
-        sizeint[1] = @intCast(maxint[1] - minint[1] + 1);
-        sizeint[2] = @intCast(maxint[2] - minint[2] + 1);
+        for (0..3) |i| {
+            const span = @as(i64, maxint[i]) - @as(i64, minint[i]) + 1;
+            if (span <= 0 or span > std.math.maxInt(u32)) return -1;
+            sizeint[i] = @intCast(span);
+        }
 
         // Check if one of the sizes is too big to be multiplied
         var bitsize: u32 = 0;
@@ -563,9 +578,9 @@ pub const XtcReader = struct {
             }
 
             i += 1;
-            thiscoord[0] += minint[0];
-            thiscoord[1] += minint[1];
-            thiscoord[2] += minint[2];
+            thiscoord[0] +%= minint[0];
+            thiscoord[1] +%= minint[1];
+            thiscoord[2] +%= minint[2];
 
             prevcoord[0] = thiscoord[0];
             prevcoord[1] = thiscoord[1];
@@ -580,10 +595,13 @@ pub const XtcReader = struct {
                 is_smaller -= 1;
             }
 
-            // Buffer overrun check (mdtraj style)
-            if (lfp + @as(usize, @intCast(@max(0, run))) > size3) {
+            // A run of n small atoms writes n + 1 atoms: the one just read
+            // and the run. Neither may pass the end of the frame, and the
+            // bit stream may not have run past its data.
+            if (lfp + 3 + @as(usize, @intCast(@max(0, run))) > size3) {
                 return -1;
             }
+            if (@as(u32, @bitCast(buf2[0])) > data_len_u) return -1;
 
             if (run > 0) {
                 // Advance thiscoord pointer into buf1 for run-length decoded atoms
@@ -594,9 +612,9 @@ pub const XtcReader = struct {
                     const rc = buf1[run_start + k_u * 3 ..][0..3];
                     decodeints(buf2, 3, @intCast(smallidx), &sizesmall, rc);
                     i += 1;
-                    rc[0] += prevcoord[0] - smallnum;
-                    rc[1] += prevcoord[1] - smallnum;
-                    rc[2] += prevcoord[2] - smallnum;
+                    rc[0] +%= prevcoord[0] -% smallnum;
+                    rc[1] +%= prevcoord[1] -% smallnum;
+                    rc[2] +%= prevcoord[2] -% smallnum;
                     if (k == 0) {
                         // Interchange first with second atom for better
                         // compression of water molecules
@@ -655,6 +673,7 @@ pub const XtcReader = struct {
                 return -1;
             }
         }
+        if (@as(u32, @bitCast(buf2[0])) > data_len_u) return -1;
 
         return lsize;
     }

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const types = @import("../types.zig");
+const Source = @import("source.zig").Source;
 
 pub const DcdError = error{
     FileNotFound,
@@ -59,10 +60,7 @@ const DcdHeader = struct {
 /// The reader reuses a single Frame buffer. The returned pointer is valid
 /// until the next call to next() or deinit().
 pub const DcdReader = struct {
-    io: std.Io,
-    file: std.Io.File,
-    reader: std.Io.File.Reader,
-    read_buffer: []u8,
+    source: Source,
     header: DcdHeader,
     /// Reused coordinate buffer (temporary, interleaved AOS) for reading.
     coord_buf: []f32,
@@ -81,20 +79,27 @@ pub const DcdReader = struct {
 
     /// Open a DCD file for reading. Reads the header and allocates buffers.
     pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Self {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        const source = Source.openFile(io, allocator, path, .{}, 64 * 1024) catch |err| {
             return switch (err) {
                 error.FileNotFound => DcdError.FileNotFound,
+                error.OutOfMemory => DcdError.OutOfMemory,
                 else => DcdError.ReadError,
             };
         };
-        errdefer file.close(io);
+        return init(allocator, source);
+    }
 
-        const read_buffer = allocator.alloc(u8, 64 * 1024) catch return DcdError.OutOfMemory;
-        errdefer allocator.free(read_buffer);
+    /// Read a DCD file that is already in memory. `bytes` must outlive the
+    /// reader; nothing is copied.
+    pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Self {
+        return init(allocator, Source.fromBytes(bytes));
+    }
 
-        var reader = file.reader(io, read_buffer);
+    /// Takes ownership of `source`, closing it on failure.
+    fn init(allocator: std.mem.Allocator, source_arg: Source) !Self {
+        var source = source_arg;
+        errdefer source.close(allocator);
 
-        // Bootstrap reader to parse header (we need endianness first).
         var hdr = DcdHeader{
             .natoms = 0,
             .nsets = 0,
@@ -105,9 +110,15 @@ pub const DcdReader = struct {
             .reverse_endian = false,
         };
 
-        try readHeader(&reader, &hdr);
+        try readHeader(&source, &hdr);
 
         const n_atoms: usize = @intCast(hdr.natoms);
+        // A frame takes 12 bytes an atom, so a count beyond what the data
+        // could hold is a damaged header. This keeps such a header from
+        // asking for gigabytes of buffers.
+        if (source.size()) |size| {
+            if (@as(u64, n_atoms) * 12 > size) return DcdError.BadFormat;
+        }
 
         const coord_buf = allocator.alloc(f32, n_atoms) catch return DcdError.OutOfMemory;
         errdefer allocator.free(coord_buf);
@@ -116,10 +127,7 @@ pub const DcdReader = struct {
         errdefer frame.deinit();
 
         return Self{
-            .io = io,
-            .file = file,
-            .reader = reader,
-            .read_buffer = read_buffer,
+            .source = source,
             .header = hdr,
             .coord_buf = coord_buf,
             .frame = frame,
@@ -132,8 +140,7 @@ pub const DcdReader = struct {
     pub fn deinit(self: *Self) void {
         self.frame.deinit();
         self.allocator.free(self.coord_buf);
-        self.allocator.free(self.read_buffer);
-        self.file.close(self.io);
+        self.source.close(self.allocator);
     }
 
     /// Number of atoms in the trajectory.
@@ -164,7 +171,7 @@ pub const DcdReader = struct {
     /// The returned pointer is valid until the next call to next() or deinit().
     pub fn next(self: *Self) !?*const types.Frame {
         // End of file exactly at a frame boundary is the only clean end.
-        _ = self.reader.interface.peekByte() catch |err| switch (err) {
+        _ = self.source.interface().peekByte() catch |err| switch (err) {
             error.EndOfStream => return null,
             else => return DcdError.ReadError,
         };
@@ -182,7 +189,7 @@ pub const DcdReader = struct {
         // Compute step and time from frame metadata.
         const fc: i64 = @intCast(self.frames_read);
         const step_i64: i64 = @as(i64, self.header.istart) + fc * @as(i64, self.header.nsavc);
-        const step: i32 = @intCast(@min(step_i64, std.math.maxInt(i32)));
+        const step: i32 = @intCast(std.math.clamp(step_i64, std.math.minInt(i32), std.math.maxInt(i32)));
         // DELTA is in AKMA units per step; convert (istart + i * nsavc) steps to ps.
         const time: f32 = @floatCast(@as(f64, @floatFromInt(step_i64)) *
             @as(f64, self.header.delta) * AKMA_TO_PS);
@@ -215,7 +222,7 @@ pub const DcdReader = struct {
                 box_vectors = triclinicVectors(lengths, ang);
             } else {
                 // Unknown block — skip it.
-                self.reader.seekBy(@intCast(uc_marker)) catch return DcdError.ReadError;
+                self.skipBlock(uc_marker) catch return DcdError.ReadError;
             }
             _ = try self.readRawInt32();
         }
@@ -230,7 +237,7 @@ pub const DcdReader = struct {
             (self.header.charmm & DCD_HAS_4DIMS) != 0)
         {
             const dim4_marker = try self.readInt32();
-            self.reader.seekBy(@intCast(dim4_marker)) catch return DcdError.ReadError;
+            self.skipBlock(dim4_marker) catch return DcdError.ReadError;
             _ = try self.readRawInt32();
         }
 
@@ -259,7 +266,7 @@ pub const DcdReader = struct {
             // Read and byte-swap each float individually.
             var raw: [4]u8 = undefined;
             for (0..natoms) |i| {
-                self.reader.interface.readSliceAll(&raw) catch |err| switch (err) {
+                self.source.interface().readSliceAll(&raw) catch |err| switch (err) {
                     error.EndOfStream => return DcdError.EndOfFile,
                     else => return DcdError.ReadError,
                 };
@@ -271,7 +278,7 @@ pub const DcdReader = struct {
             const byte_count = natoms * 4;
             const tmp = self.coord_buf[0..natoms];
             const tmp_bytes: [*]u8 = @ptrCast(tmp.ptr);
-            self.reader.interface.readSliceAll(tmp_bytes[0..byte_count]) catch |err| switch (err) {
+            self.source.interface().readSliceAll(tmp_bytes[0..byte_count]) catch |err| switch (err) {
                 error.EndOfStream => return DcdError.EndOfFile,
                 else => return DcdError.ReadError,
             };
@@ -286,11 +293,18 @@ pub const DcdReader = struct {
     // Low-level I/O helpers
     // ========================================================================
 
+    /// Skip a block whose length marker has just been read. A negative
+    /// length is not a block.
+    fn skipBlock(self: *Self, marker: i32) !void {
+        if (marker < 0) return DcdError.BadFormat;
+        try self.source.skip(@intCast(marker));
+    }
+
     /// Read a raw int32 as little-endian regardless of endianness flag.
     /// Used for the very first int (before we know endianness).
     fn readRawInt32(self: *Self) !i32 {
         var buf: [4]u8 = undefined;
-        self.reader.interface.readSliceAll(&buf) catch |err| switch (err) {
+        self.source.interface().readSliceAll(&buf) catch |err| switch (err) {
             error.EndOfStream => return DcdError.EndOfFile,
             else => return DcdError.ReadError,
         };
@@ -300,7 +314,7 @@ pub const DcdReader = struct {
     /// Read int32 with endian handling.
     fn readInt32(self: *Self) !i32 {
         var buf: [4]u8 = undefined;
-        self.reader.interface.readSliceAll(&buf) catch |err| switch (err) {
+        self.source.interface().readSliceAll(&buf) catch |err| switch (err) {
             error.EndOfStream => return DcdError.EndOfFile,
             else => return DcdError.ReadError,
         };
@@ -313,7 +327,7 @@ pub const DcdReader = struct {
     /// Read float64 with endian handling.
     fn readFloat64(self: *Self) !f64 {
         var buf: [8]u8 = undefined;
-        self.reader.interface.readSliceAll(&buf) catch |err| switch (err) {
+        self.source.interface().readSliceAll(&buf) catch |err| switch (err) {
             error.EndOfStream => return DcdError.EndOfFile,
             else => return DcdError.ReadError,
         };
@@ -367,15 +381,15 @@ fn triclinicVectors(l: [3]f32, ang: [3]f32) [3][3]f32 {
 }
 
 // ============================================================================
-// Header parser (free function, operates on a std.Io.File.Reader)
+// Header parser (free function, operates on a Source)
 // ============================================================================
 
-fn readHeader(reader: *std.Io.File.Reader, hdr: *DcdHeader) !void {
+fn readHeader(reader: *Source, hdr: *DcdHeader) !void {
     // Helper closures — inline so we can use the reader and hdr from the outer scope.
     const readRawInt = struct {
-        fn call(r: *std.Io.File.Reader) !i32 {
+        fn call(r: *Source) !i32 {
             var buf: [4]u8 = undefined;
-            r.interface.readSliceAll(&buf) catch |err| switch (err) {
+            r.interface().readSliceAll(&buf) catch |err| switch (err) {
                 error.EndOfStream => return DcdError.EndOfFile,
                 else => return DcdError.ReadError,
             };
@@ -418,7 +432,7 @@ fn readHeader(reader: *std.Io.File.Reader, hdr: *DcdHeader) !void {
 
     // 2. Read 84-byte header block.
     var hdrbuf: [84]u8 = undefined;
-    reader.interface.readSliceAll(&hdrbuf) catch |err| switch (err) {
+    reader.interface().readSliceAll(&hdrbuf) catch |err| switch (err) {
         error.EndOfStream => return DcdError.BadFormat,
         else => return DcdError.ReadError,
     };
@@ -455,9 +469,9 @@ fn readHeader(reader: *std.Io.File.Reader, hdr: *DcdHeader) !void {
 
     // Trailing marker of block 1.
     const readIntSwap = struct {
-        fn call(r: *std.Io.File.Reader, s: bool) !i32 {
+        fn call(r: *Source, s: bool) !i32 {
             var buf: [4]u8 = undefined;
-            r.interface.readSliceAll(&buf) catch |err| switch (err) {
+            r.interface().readSliceAll(&buf) catch |err| switch (err) {
                 error.EndOfStream => return DcdError.EndOfFile,
                 else => return DcdError.ReadError,
             };
@@ -476,9 +490,11 @@ fn readHeader(reader: *std.Io.File.Reader, hdr: *DcdHeader) !void {
     const ntitle = try readIntSwap(reader, swap);
     if (ntitle < 0) return DcdError.BadFormat;
 
-    const title_bytes: usize = @intCast(ntitle * 80);
+    // The block holds the line count and that many 80-byte lines.
+    if (ntitle != @divExact(title_block_size - 4, 80)) return DcdError.BadFormat;
+    const title_bytes: usize = @intCast(title_block_size - 4);
     if (title_bytes > 0) {
-        reader.seekBy(@intCast(title_bytes)) catch return DcdError.ReadError;
+        reader.skip(title_bytes) catch return DcdError.ReadError;
     }
     _ = try readRawInt(reader); // trailing marker
 
@@ -487,7 +503,8 @@ fn readHeader(reader: *std.Io.File.Reader, hdr: *DcdHeader) !void {
     if (natom_marker != 4) return DcdError.BadFormat;
 
     hdr.natoms = try readIntSwap(reader, swap);
-    if (hdr.natoms <= 0) return DcdError.BadFormat;
+    // A coordinate block's byte count (4 per atom) must fit its int32 marker.
+    if (hdr.natoms <= 0 or hdr.natoms > std.math.maxInt(i32) / 4) return DcdError.BadFormat;
 
     const natom_trail = try readIntSwap(reader, swap);
     if (natom_trail != 4) return DcdError.BadFormat;
@@ -748,4 +765,70 @@ test "DcdReader without unit cell has no box angles" {
     _ = (try r.next()).?;
     try std.testing.expect(r.box_angles == null);
     try std.testing.expect(r.box_lengths == null);
+}
+
+test "DcdReader.fromBytes yields the same frames as open" {
+    const a = std.testing.allocator;
+    const bytes = try buildTestDcd(a, .{ .nframes = 4, .natoms = 5, .cell = .{ 10, 90, 20, 90, 90, 30 } });
+    defer a.free(bytes);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var from_file = try openTestDcd(&tmp, bytes);
+    defer from_file.deinit();
+    var from_memory = try DcdReader.fromBytes(a, bytes);
+    defer from_memory.deinit();
+    try std.testing.expectEqual(from_file.nAtoms(), from_memory.nAtoms());
+
+    var frames: usize = 0;
+    while (try from_file.next()) |expected| {
+        const actual = (try from_memory.next()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(f32, expected.x, actual.x);
+        try std.testing.expectEqualSlices(f32, expected.y, actual.y);
+        try std.testing.expectEqualSlices(f32, expected.z, actual.z);
+        try std.testing.expectEqual(expected.time, actual.time);
+        try std.testing.expectEqual(expected.box_vectors, actual.box_vectors);
+        frames += 1;
+    }
+    try std.testing.expect((try from_memory.next()) == null);
+    try std.testing.expectEqual(@as(usize, 4), frames);
+}
+
+test "DcdReader.fromBytes reports TruncatedFrame for input cut inside a frame" {
+    const a = std.testing.allocator;
+    const bytes = try buildTestDcd(a, .{});
+    defer a.free(bytes);
+    for ([_]usize{ 1, 3, 4, 10, 30, 47 }) |cut| {
+        var r = try DcdReader.fromBytes(a, bytes[0 .. bytes.len - cut]);
+        defer r.deinit();
+        try std.testing.expect((try r.next()) != null);
+        try std.testing.expect((try r.next()) != null);
+        try std.testing.expectError(DcdError.TruncatedFrame, r.next());
+    }
+}
+
+test "DcdReader.fromBytes refuses damaged input without crashing" {
+    const a = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for ([_]?[6]f64{ null, .{ 10, 90, 20, 90, 90, 30 } }) |cell| {
+        const bytes = try buildTestDcd(a, .{ .nframes = 6, .natoms = 40, .cell = cell });
+        defer a.free(bytes);
+        for (0..600) |round| {
+            const copy = try a.dupe(u8, bytes);
+            defer a.free(copy);
+            // Garble a few bytes, the header's among them, or cut the file short.
+            for (0..1 + round % 4) |_| {
+                const limit = if (round % 2 == 0) @min(copy.len, 280) else copy.len;
+                copy[random.uintLessThan(usize, limit)] = random.int(u8);
+            }
+            const cut = if (round % 5 == 0) random.uintLessThan(usize, copy.len) else copy.len;
+            var reader = DcdReader.fromBytes(a, copy[0..cut]) catch continue;
+            defer reader.deinit();
+            var frames: usize = 0;
+            while (frames < 64) : (frames += 1) {
+                const frame = reader.next() catch break;
+                if (frame == null) break;
+            }
+        }
+    }
 }
