@@ -38,6 +38,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const native_endian = @import("builtin").cpu.arch.endian();
+const Source = @import("source.zig").Source;
 
 pub const TrrError = error{
     FileNotFound,
@@ -112,45 +113,55 @@ pub const TrrFrame = struct {
 
 /// TRR file reader
 pub const TrrReader = struct {
-    io_handle: std.Io,
-    file: std.Io.File,
-    reader: std.Io.File.Reader,
-    read_buf: *[READ_BUF_SIZE]u8,
+    source: Source,
     allocator: Allocator,
     natoms: i32,
 
     const Self = @This();
 
     pub fn open(io_handle: std.Io, allocator: Allocator, path: []const u8) !Self {
-        const file = std.Io.Dir.cwd().openFile(io_handle, path, .{ .allow_directory = false }) catch |err| return mapOpenError(err);
-        errdefer file.close(io_handle);
+        const source = Source.openFile(io_handle, allocator, path, .{ .allow_directory = false }, READ_BUF_SIZE) catch |err| switch (err) {
+            error.OutOfMemory => return TrrError.OutOfMemory,
+            else => |e| return mapOpenError(e),
+        };
+        return init(allocator, source);
+    }
 
-        const read_buf = allocator.create([READ_BUF_SIZE]u8) catch return TrrError.OutOfMemory;
-        errdefer allocator.destroy(read_buf);
+    /// Read a TRR file that is already in memory. `bytes` must outlive the
+    /// reader; nothing is copied.
+    pub fn fromBytes(allocator: Allocator, bytes: []const u8) !Self {
+        return init(allocator, Source.fromBytes(bytes));
+    }
 
+    /// Takes ownership of `source`, closing it on failure.
+    fn init(allocator: Allocator, source: Source) !Self {
         var self = Self{
-            .io_handle = io_handle,
-            .file = file,
-            .reader = undefined,
-            .read_buf = read_buf,
+            .source = source,
             .allocator = allocator,
             .natoms = 0,
         };
-        self.reader = file.reader(io_handle, read_buf);
+        errdefer self.source.close(allocator);
 
         // Read first header to get natoms
         const header = try self.readHeader();
         self.natoms = header.natoms;
+        // A frame's vectors take at least 12 bytes an atom, so a count beyond
+        // what the data could hold is a damaged header. This keeps such a
+        // header from asking for gigabytes of buffers.
+        if (self.source.size()) |size| {
+            const has_vectors = header.x_size != 0 or header.v_size != 0 or header.f_size != 0;
+            const per_atom: u64 = if (has_vectors) 12 else 1;
+            if (@as(u64, @intCast(header.natoms)) * per_atom > size) return TrrError.InvalidHeader;
+        }
 
         // Rewind: we consumed the first header just to learn natoms; replay from byte 0.
-        self.reader.seekTo(0) catch return TrrError.ReadError;
+        self.source.seekTo(0) catch return TrrError.ReadError;
 
         return self;
     }
 
     pub fn close(self: *Self) void {
-        self.allocator.destroy(self.read_buf);
-        self.file.close(self.io_handle);
+        self.source.close(self.allocator);
     }
 
     pub fn getNumAtoms(self: *const Self) i32 {
@@ -249,7 +260,9 @@ pub const TrrReader = struct {
         if (slen != expected_len) return TrrError.InvalidHeader;
 
         // XDR string encoding: 4 bytes for string length + data padded to 4-byte boundary
-        const str_len: usize = @intCast(try self.readInt());
+        const str_len_field = try self.readInt();
+        if (str_len_field < 0 or str_len_field > 256) return TrrError.InvalidHeader;
+        const str_len: usize = @intCast(str_len_field);
         const padded_len = ((str_len + 3) / 4) * 4;
         try self.skipBytes(padded_len);
 
@@ -267,6 +280,16 @@ pub const TrrReader = struct {
         header.f_size = try self.readInt();
         header.natoms = try self.readInt();
 
+        // Refuse counts and sizes that no TRR file has, before they are
+        // divided by, multiplied or used as lengths.
+        if (header.natoms <= 0 or header.natoms > @divTrunc(std.math.maxInt(i32), @as(i32, DIM * 8))) return TrrError.InvalidHeader;
+        for ([_]i32{
+            header.ir_size,  header.e_size,   header.box_size, header.vir_size, header.pres_size,
+            header.top_size, header.sym_size, header.x_size,   header.v_size,   header.f_size,
+        }) |size| {
+            if (size < 0) return TrrError.InvalidHeader;
+        }
+
         // Determine float size (single or double precision)
         const nflsize = blk: {
             if (header.box_size != 0) {
@@ -281,7 +304,13 @@ pub const TrrReader = struct {
                 break :blk @as(i32, 4); // default to float
             }
         };
+        if (nflsize != 4 and nflsize != 8) return TrrError.InvalidHeader;
         header.is_double = (nflsize == 8);
+        const vector_size = header.natoms * @as(i32, DIM) * nflsize;
+        if (header.box_size != 0 and header.box_size != @as(i32, DIM * DIM) * nflsize) return TrrError.InvalidHeader;
+        for ([_]i32{ header.x_size, header.v_size, header.f_size }) |size| {
+            if (size != 0 and size != vector_size) return TrrError.InvalidHeader;
+        }
 
         // Step and nre
         header.step = try self.readInt();
@@ -302,7 +331,7 @@ pub const TrrReader = struct {
     }
 
     inline fn io(self: *Self) *std.Io.Reader {
-        return &self.reader.interface;
+        return self.source.interface();
     }
 
     fn readInt(self: *Self) !i32 {
@@ -432,14 +461,17 @@ pub const TrrWriter = struct {
                 // Validate natoms from existing file and get file size
                 const file_size = file.length(io_handle) catch return TrrError.IoError;
                 if (file_size > 0) {
-                    const read_buf = allocator.create([READ_BUF_SIZE]u8) catch return TrrError.OutOfMemory;
-                    defer allocator.destroy(read_buf);
+                    const read_buf = allocator.alloc(u8, READ_BUF_SIZE) catch return TrrError.OutOfMemory;
+                    defer allocator.free(read_buf);
 
+                    // Borrows `file` and `read_buf`; it is never closed.
                     var temp_reader = TrrReader{
-                        .io_handle = io_handle,
-                        .file = file,
-                        .reader = file.reader(io_handle, read_buf),
-                        .read_buf = read_buf,
+                        .source = .{ .file = .{
+                            .io = io_handle,
+                            .handle = file,
+                            .reader = file.reader(io_handle, read_buf),
+                            .buffer = read_buf,
+                        } },
                         .allocator = allocator,
                         .natoms = 0,
                     };

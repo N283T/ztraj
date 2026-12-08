@@ -53,5 +53,6 @@ test {
     _ = io.dcd;
     _ = io.xtc;
     _ = io.trr;
+    _ = io.source;
     _ = io.mmcif;
 }

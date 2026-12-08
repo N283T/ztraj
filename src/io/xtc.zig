@@ -49,7 +49,7 @@ pub const XtcReader = struct {
     /// Allocates a single Frame buffer sized to the number of atoms in the file.
     /// Returns error.FileNotFound if the path does not exist.
     pub fn open(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Self {
-        var inner = XtcReaderInner.open(io, allocator, path) catch |err| {
+        const inner = XtcReaderInner.open(io, allocator, path) catch |err| {
             return switch (err) {
                 XtcError.FileNotFound => XtcReadError.FileNotFound,
                 XtcError.InvalidMagic => XtcReadError.InvalidMagic,
@@ -57,13 +57,30 @@ pub const XtcReader = struct {
                 else => XtcReadError.ReadError,
             };
         };
+        return init(allocator, inner);
+    }
+
+    /// Read an XTC file that is already in memory. `bytes` must outlive the
+    /// reader; nothing is copied.
+    pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8) !Self {
+        const inner = XtcReaderInner.fromBytes(allocator, bytes) catch |err| {
+            return switch (err) {
+                XtcError.FileNotFound => XtcReadError.FileNotFound,
+                XtcError.InvalidMagic => XtcReadError.InvalidMagic,
+                XtcError.OutOfMemory => XtcReadError.OutOfMemory,
+                else => XtcReadError.ReadError,
+            };
+        };
+        return init(allocator, inner);
+    }
+
+    /// Takes ownership of `inner_arg`, closing it on failure.
+    fn init(allocator: std.mem.Allocator, inner_arg: XtcReaderInner) !Self {
+        var inner = inner_arg;
         errdefer inner.close();
 
         const n_atoms: usize = @intCast(inner.natoms);
-        const frame = types.Frame.init(allocator, n_atoms) catch |err| {
-            inner.close();
-            return err;
-        };
+        const frame = try types.Frame.init(allocator, n_atoms);
 
         return Self{
             .inner = inner,
@@ -226,4 +243,59 @@ test "XtcReader open error is FileNotFound for missing path" {
     const allocator = std.testing.allocator;
     const err = XtcReader.open(testIo(), allocator, "/no/such/path/trajectory.xtc");
     try std.testing.expectError(XtcReadError.FileNotFound, err);
+}
+
+test "XtcReader.fromBytes yields the same frames as open" {
+    const allocator = std.testing.allocator;
+    const io = testIo();
+    const path = "test_data/1l2y.xtc";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .unlimited);
+    defer allocator.free(bytes);
+
+    var from_file = try XtcReader.open(io, allocator, path);
+    defer from_file.deinit();
+    var from_memory = try XtcReader.fromBytes(allocator, bytes);
+    defer from_memory.deinit();
+    try std.testing.expectEqual(from_file.nAtoms(), from_memory.nAtoms());
+
+    var frames: usize = 0;
+    while (try from_file.next()) |expected| {
+        const actual = (try from_memory.next()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(f32, expected.x, actual.x);
+        try std.testing.expectEqualSlices(f32, expected.y, actual.y);
+        try std.testing.expectEqualSlices(f32, expected.z, actual.z);
+        try std.testing.expectEqual(expected.time, actual.time);
+        try std.testing.expectEqual(expected.step, actual.step);
+        try std.testing.expectEqual(expected.box_vectors, actual.box_vectors);
+        frames += 1;
+    }
+    try std.testing.expect((try from_memory.next()) == null);
+    try std.testing.expect(frames > 0);
+}
+
+test "XtcReader.fromBytes refuses damaged input without crashing" {
+    const allocator = std.testing.allocator;
+    const whole = try std.Io.Dir.cwd().readFileAlloc(testIo(), "test_data/1l2y.xtc", allocator, .unlimited);
+    defer allocator.free(whole);
+    const bytes = whole[0..@min(whole.len, 20000)];
+
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    for (0..600) |round| {
+        const copy = try allocator.dupe(u8, bytes);
+        defer allocator.free(copy);
+        // Garble a few bytes, the header's among them, or cut the file short.
+        for (0..1 + round % 4) |_| {
+            const limit = if (round % 2 == 0) @min(copy.len, 120) else copy.len;
+            copy[random.uintLessThan(usize, limit)] = random.int(u8);
+        }
+        const cut = if (round % 5 == 0) random.uintLessThan(usize, copy.len) else copy.len;
+        var reader = XtcReader.fromBytes(allocator, copy[0..cut]) catch continue;
+        defer reader.deinit();
+        var frames: usize = 0;
+        while (frames < 64) : (frames += 1) {
+            const frame = reader.next() catch break;
+            if (frame == null) break;
+        }
+    }
 }

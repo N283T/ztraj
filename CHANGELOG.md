@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- `XtcReader.fromBytes`, `TrrReader.fromBytes` and `DcdReader.fromBytes` read a trajectory that is already in memory, with no `std.Io` and no file system (for WebAssembly in a browser, for example). The low-level `xdr.XtcReader` and `xdr.TrrReader` have the same entry point. File and memory input share one code path through `io.source.Source`
+
+### Fixed
+- XTC, TRR and DCD readers: damaged or truncated input is refused with an error instead of crashing. Found by garbling and cutting test files: a run of small atoms at the end of an XTC frame wrote past the frame, the XTC bit decoder could read past its buffer, coordinate bounds and TRR/DCD header sizes overflowed or were used unchecked, and an atom count larger than the data could hold asked for gigabytes of buffers
+- XTC reader: packed integers are decoded with unsigned arithmetic as xdrfile does, so sizes close to 2^24 no longer go through a negative intermediate value
+- `XtcReader.open` and `TrrReader.open` closed the file twice when the frame buffer could not be allocated
+
 ## [0.10.0] - 2026-11-26
 
 ### Changed
