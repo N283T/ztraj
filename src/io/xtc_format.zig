@@ -427,6 +427,37 @@ pub const XtcReader = struct {
         };
     }
 
+    /// Pass the next frame over without unpacking it: a frame says how
+    /// many bytes its coordinates take, so this costs a seek.
+    ///
+    /// Returns `XtcError.EndOfFile` at the end, as `readFrame` does. The
+    /// header is checked as far as `readFrame` checks it before unpacking,
+    /// and a frame that the data ends inside is an error; the packed
+    /// coordinates themselves are not looked at.
+    pub fn skipFrame(self: *Self) !void {
+        const magic = self.readInt() catch return XtcError.EndOfFile;
+        if (magic != XTC_MAGIC) return XtcError.InvalidMagic;
+        if (try self.readInt() != self.natoms) return XtcError.ReadError;
+        // Step, time and the box.
+        self.io().discardAll(44) catch |err| return mapIoError(err);
+        if (try self.readInt() != self.natoms) return XtcError.DecompressionError;
+
+        // Nine atoms or fewer are plain floats. More are packed, behind the
+        // precision, the bounds, the small index and the length in bytes,
+        // and padded to four bytes.
+        const rest: u64 = if (self.natoms <= 9) @as(u64, @intCast(self.natoms)) * 12 else packed_len: {
+            self.io().discardAll(32) catch |err| return mapIoError(err);
+            const data_len = try self.readInt();
+            if (data_len < 0) return XtcError.DecompressionError;
+            break :packed_len (@as(u64, @intCast(data_len)) + 3) / 4 * 4;
+        };
+        // Seeking past the end of a file goes unnoticed, so the last four
+        // bytes are read: they are there only if the whole frame is.
+        if (rest < 4) return;
+        self.source.skip(rest - 4) catch return XtcError.ReadError;
+        _ = self.readInt() catch return XtcError.ReadError;
+    }
+
     // ============================================
     // XDR I/O (big-endian, 4 bytes per element)
     // ============================================
@@ -1212,6 +1243,83 @@ test "read 1l2y.xtc all frames" {
     }
 
     try std.testing.expectEqual(@as(usize, 38), frame_count);
+}
+
+test "skipFrame passes over frames that readFrame then follows" {
+    const allocator = std.testing.allocator;
+    const path = "test_data/1l2y.xtc";
+
+    // Every frame, read in order.
+    var all: std.ArrayList([]f32) = .empty;
+    defer {
+        for (all.items) |coords| allocator.free(coords);
+        all.deinit(allocator);
+    }
+    {
+        var reader = try XtcReader.open(std.testing.io, allocator, path);
+        defer reader.close();
+        while (true) {
+            const frame = reader.readFrame() catch |err| {
+                if (err == XtcError.EndOfFile) break;
+                return err;
+            };
+            try all.append(allocator, frame.coords);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 38), all.items.len);
+
+    // Every third frame, the two between skipped: from a file and from memory.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .unlimited);
+    defer allocator.free(bytes);
+    var from_file = try XtcReader.open(std.testing.io, allocator, path);
+    defer from_file.close();
+    var from_memory = try XtcReader.fromBytes(allocator, bytes);
+    defer from_memory.close();
+    for ([_]*XtcReader{ &from_file, &from_memory }) |reader| {
+        for (all.items, 0..) |expected, index| {
+            if (index % 3 != 0) {
+                try reader.skipFrame();
+                continue;
+            }
+            var frame = try reader.readFrame();
+            defer frame.deinit(allocator);
+            try std.testing.expectEqualSlices(f32, expected, frame.coords);
+        }
+        try std.testing.expectError(XtcError.EndOfFile, reader.skipFrame());
+    }
+}
+
+test "skipFrame refuses a frame the data ends inside" {
+    const allocator = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "test_data/1l2y.xtc", allocator, .unlimited);
+    defer allocator.free(bytes);
+
+    // Cut inside the packed coordinates of the first frame and of the
+    // second. (A piece shorter than its atom count is not opened at all.)
+    for ([_]usize{ 320, 600, 1500, 2000 }) |len| {
+        var reader = try XtcReader.fromBytes(allocator, bytes[0..len]);
+        defer reader.close();
+        // Whole frames pass; the one that is cut does not, and is not
+        // taken for the end.
+        var whole: usize = 0;
+        while (true) : (whole += 1) {
+            reader.skipFrame() catch |err| {
+                try std.testing.expectEqual(XtcError.ReadError, err);
+                break;
+            };
+        }
+        try std.testing.expect(whole <= 1);
+    }
+
+    // The same cut in a file, where a seek past the end does not fail by itself.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "cut.xtc", .data = bytes[0..600] });
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/cut.xtc", .{tmp.sub_path});
+    var reader = try XtcReader.open(std.testing.io, allocator, path);
+    defer reader.close();
+    try std.testing.expectError(XtcError.ReadError, reader.skipFrame());
 }
 
 test "read large xtc (6qfk 90MB)" {
