@@ -4,6 +4,7 @@
 
 ### Added
 - `XtcReader.fromBytes`, `TrrReader.fromBytes` and `DcdReader.fromBytes` read a trajectory that is already in memory, with no `std.Io` and no file system (for WebAssembly in a browser, for example). The low-level `xdr.XtcReader` and `xdr.TrrReader` have the same entry point. File and memory input share one code path through `io.source.Source`
+- `XtcReader.skip()` passes a frame over without unpacking it, for the frames a stride or a start frame leaves out: an XTC frame says how many bytes it is, so a skipped frame costs a seek. The low-level `xdr.XtcReader.skipFrame()` does the work. A frame the data ends inside is still an error
 
 ### Fixed
 - XTC, TRR and DCD readers: damaged or truncated input is refused with an error instead of crashing. Found by garbling and cutting test files: a run of small atoms at the end of an XTC frame wrote past the frame, the XTC bit decoder could read past its buffer, coordinate bounds and TRR/DCD header sizes overflowed or were used unchecked, and an atom count larger than the data could hold asked for gigabytes of buffers

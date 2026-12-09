@@ -131,6 +131,22 @@ pub const XtcReader = struct {
         return &self.frame;
     }
 
+    /// Pass the next frame over without unpacking it; false at the end of
+    /// the file. A frame says how many bytes it is, so this costs a seek:
+    /// use it for the frames a stride or a start frame leaves out. The frame
+    /// `next()` last returned stays as it is.
+    pub fn skip(self: *Self) !bool {
+        self.inner.skipFrame() catch |err| {
+            if (err == XtcError.EndOfFile) return false;
+            return switch (err) {
+                XtcError.InvalidMagic => XtcReadError.InvalidMagic,
+                XtcError.DecompressionError => XtcReadError.DecompressionError,
+                else => XtcReadError.ReadError,
+            };
+        };
+        return true;
+    }
+
     /// Free the Frame buffer and close the underlying file.
     pub fn deinit(self: *Self) void {
         self.frame.deinit();
@@ -271,6 +287,36 @@ test "XtcReader.fromBytes yields the same frames as open" {
     }
     try std.testing.expect((try from_memory.next()) == null);
     try std.testing.expect(frames > 0);
+}
+
+test "XtcReader.skip leaves next() at the frame after" {
+    const allocator = std.testing.allocator;
+    const path = "test_data/1l2y.xtc";
+
+    var plain = try XtcReader.open(testIo(), allocator, path);
+    defer plain.deinit();
+    var skipping = try XtcReader.open(testIo(), allocator, path);
+    defer skipping.deinit();
+
+    // Frames 1, 6, 11, ...: four skipped after each one read.
+    var index: usize = 0;
+    var read: usize = 0;
+    while (try plain.next()) |expected| : (index += 1) {
+        if (index % 5 != 0) {
+            try std.testing.expect(try skipping.skip());
+            continue;
+        }
+        const actual = (try skipping.next()) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(f32, expected.x, actual.x);
+        try std.testing.expectEqualSlices(f32, expected.y, actual.y);
+        try std.testing.expectEqualSlices(f32, expected.z, actual.z);
+        try std.testing.expectEqual(expected.step, actual.step);
+        read += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 38), index);
+    try std.testing.expectEqual(@as(usize, 8), read);
+    try std.testing.expect(!try skipping.skip());
+    try std.testing.expect((try skipping.next()) == null);
 }
 
 test "XtcReader.fromBytes refuses damaged input without crashing" {
