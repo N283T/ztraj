@@ -40,3 +40,4 @@ with pyztraj.open_xtc("trajectory.xtc", struct.n_atoms) as reader:
     for frame in reader:
         rg = pyztraj.compute_rg(frame.coords, struct.masses)
 ```
+
