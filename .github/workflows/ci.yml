@@ -32,22 +32,70 @@ env:
 #   of every lazy dependency it finds in the cache, and an outdated one breaks
 #   the build.
 jobs:
+  # Decides whether the change touches anything but documentation. A
+  # documentation-only change still runs every job, so the required checks
+  # report, but their steps are skipped (a matrix job skipped as a whole
+  # would report under an unexpanded name and leave its check pending).
+  # Manual runs and anything the file list cannot settle run everything.
+  changes:
+    name: Detect documentation-only changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          files=""
+          if [ "$EVENT" = pull_request ]; then
+            files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            # The compare API lists at most 300 files: more counts as code.
+            files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+              --jq 'if (.files | length) >= 300 then "" else .files[] | .filename, (.previous_filename // empty) end')
+          fi
+          code=false
+          [ -n "$files" ] || code=true
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            case "$f" in
+              *.md | docs/* | plans/* | LICENSE | .gitignore) ;;
+              *) code=true ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Files other than documentation changed: $code"
+
   fmt:
+    needs: [changes]
     runs-on: ubuntu-latest
     name: Format check
     timeout-minutes: 20
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
       - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
           cache-key: ${{ hashFiles('build.zig.zon') }}
 
       - name: Check formatting
+        if: needs.changes.outputs.code == 'true'
         run: zig fmt --check src/
 
   build:
@@ -60,28 +108,34 @@ jobs:
           - os: macos-latest
             name: macOS
 
-    runs-on: ${{ matrix.os }}
+    # Documentation only: the steps are skipped, so any runner will do.
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
     name: Build (${{ matrix.name }})
-    needs: [fmt]
+    needs: [changes, fmt]
     timeout-minutes: 25
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
       - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
           cache-key: ${{ hashFiles('build.zig.zon') }}
 
       - name: Run tests
+        if: needs.changes.outputs.code == 'true'
         run: zig build test
 
       - name: Build Release
+        if: needs.changes.outputs.code == 'true'
         run: zig build -Doptimize=ReleaseFast
 
       - name: Test CLI
+        if: needs.changes.outputs.code == 'true'
         run: |
           ./zig-out/bin/ztraj --help
           ./zig-out/bin/ztraj --version
@@ -104,52 +158,63 @@ jobs:
             lib: ztraj.dll
             lib_path: ./zig-out/bin/ztraj.dll
 
-    runs-on: ${{ matrix.os }}
+    # Documentation only: the steps are skipped, so any runner will do.
+    runs-on: ${{ needs.changes.outputs.code == 'true' && matrix.os || 'ubuntu-latest' }}
     name: Python (${{ matrix.name }})
-    needs: [fmt]
+    needs: [changes, fmt]
     timeout-minutes: 25
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
       - name: Setup Zig
+        if: needs.changes.outputs.code == 'true'
         uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
           cache-key: ${{ hashFiles('build.zig.zon') }}
 
       - name: Build shared library
+        if: needs.changes.outputs.code == 'true'
         run: zig build -Doptimize=ReleaseFast
 
       - name: Check shared library exists
+        if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
           ls -la ${{ matrix.lib_path }}
 
       - name: Setup Python
+        if: needs.changes.outputs.code == 'true'
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
         with:
           python-version: '3.12'
 
       - name: Install uv
+        if: needs.changes.outputs.code == 'true'
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
       - name: Install Python package
+        if: needs.changes.outputs.code == 'true'
         working-directory: python
         run: uv pip install --system -e ".[dev]"
 
       - name: Run Python tests
+        if: needs.changes.outputs.code == 'true'
         working-directory: python
         run: pytest tests/ -v
 
       - name: Run linter
+        if: needs.changes.outputs.code == 'true'
         working-directory: python
         run: |
           ruff check pyztraj/
           ruff format --check pyztraj/
 
       - name: Test import
+        if: needs.changes.outputs.code == 'true'
         run: |
           python -c "
           import pyztraj
@@ -157,6 +222,7 @@ jobs:
           "
 
       - name: Check package and library versions agree
+        if: needs.changes.outputs.code == 'true'
         run: |
           python -c "
           import importlib.metadata
@@ -167,14 +233,16 @@ jobs:
           "
 
       - name: Test bundled CLI
+        if: needs.changes.outputs.code == 'true'
         run: |
           ztraj --help
           ztraj --version
 
   validate:
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     name: Validation suite
-    needs: [fmt]
+    needs: [changes, fmt]
     timeout-minutes: 30
 
     steps:
@@ -207,9 +275,10 @@ jobs:
         run: pytest tests/test_validation.py -v
 
   sdist:
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     name: Source dist smoke test
-    needs: [fmt]
+    needs: [changes, fmt]
     timeout-minutes: 30
 
     steps:
