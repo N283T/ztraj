@@ -58,10 +58,20 @@ pub fn ThreadPool(comptime Context: type, comptime Result: type) type {
         }
 
         /// Start all worker threads and wait for completion.
+        /// If a spawn fails partway, already-spawned threads are joined before
+        /// returning the error so workers cannot outlive the pool.
         pub fn run(self: *Self) !void {
+            var spawned: usize = 0;
+            errdefer {
+                for (self.threads[0..spawned]) |thread| {
+                    thread.join();
+                }
+            }
+
             // Spawn worker threads
             for (self.threads, 0..) |*thread, i| {
                 thread.* = try std.Thread.spawn(.{}, workerLoop, .{ self, i });
+                spawned += 1;
             }
 
             // Wait for all threads to complete

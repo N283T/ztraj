@@ -1,4 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// Cross-backend safe `@Vector(N, bool)` -> `uN` bitmask conversion
+/// (from `zbiokit-commons/src/simd.zig @ dfed06c`).
+inline fn boolMaskToInt(comptime N: comptime_int, v: @Vector(N, bool)) @Int(.unsigned, N) {
+    if (builtin.zig_backend == .stage2_llvm) {
+        return @bitCast(@as(@Vector(N, u1), @intFromBool(v)));
+    }
+    const Mask = @Int(.unsigned, N);
+    var mask: Mask = 0;
+    inline for (0..N) |i| {
+        if (v[i]) mask |= @as(Mask, 1) << i;
+    }
+    return mask;
+}
 
 // ============================================================================
 // Lee-Richards SIMD helpers
@@ -89,7 +104,7 @@ pub fn circlesOverlapBatch4(
     const sum_radii = ri + rj;
     const overlaps = d < sum_radii;
 
-    return @bitCast(overlaps);
+    return boolMaskToInt(4, overlaps);
 }
 
 /// SIMD-optimized batch xy-distance calculation for Lee-Richards (8-wide).
@@ -177,7 +192,7 @@ pub fn circlesOverlapBatch8(
     const sum_radii = ri + rj;
     const overlaps = d < sum_radii;
 
-    return @bitCast(overlaps);
+    return boolMaskToInt(8, overlaps);
 }
 
 // ============================================================================
@@ -251,7 +266,7 @@ pub fn circlesOverlapBatch4Gen(comptime T: type) type {
             const sum_radii = ri + rj;
             const overlaps = d < sum_radii;
 
-            return @bitCast(overlaps);
+            return boolMaskToInt(4, overlaps);
         }
     };
 }
@@ -323,7 +338,7 @@ pub fn circlesOverlapBatch8Gen(comptime T: type) type {
             const sum_radii = ri + rj;
             const overlaps = d < sum_radii;
 
-            return @bitCast(overlaps);
+            return boolMaskToInt(8, overlaps);
         }
     };
 }
