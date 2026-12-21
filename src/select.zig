@@ -11,8 +11,9 @@
 //!   - Element-based selection (.N, .C, ...)
 
 const std = @import("std");
-const types = @import("types.zig");
-const element_mod = @import("element.zig");
+const traj = @import("zbiokit_traj");
+const types = traj.types;
+const element_mod = traj.element;
 pub const Element = element_mod.Element;
 
 // ============================================================================

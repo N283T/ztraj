@@ -3,8 +3,10 @@
 //! Public API surface. Import this module to access all ztraj types and
 //! analysis functions.
 
-pub const types = @import("types.zig");
-pub const element = @import("element.zig");
+const traj = @import("zbiokit_traj");
+
+pub const types = traj.types;
+pub const element = traj.element;
 pub const simd = @import("simd.zig");
 pub const thread_pool = @import("thread_pool.zig");
 pub const neighbor_list = @import("neighbor_list.zig");

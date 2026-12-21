@@ -1,7 +1,7 @@
 //! Per-atom Root Mean Square Fluctuation (RMSF) over a trajectory.
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 const simd = @import("../simd.zig");
 
 const vec_len = simd.optimal_vector_width.f64_width;

@@ -4,7 +4,7 @@
 //! to the caller (e.g., numpy.linalg.eigh on the Python side).
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 const simd = @import("../simd/vec.zig");
 
 /// Compute the covariance matrix of atomic coordinate fluctuations.

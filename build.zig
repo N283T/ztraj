@@ -6,45 +6,39 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // When set, only the `ztraj-io` module is configured and the lazy `zsasa`
-    // dependency is never requested, so it is never fetched. Package consumers
-    // that only need file I/O pass `.io_only = true` to `b.dependency("ztraj")`.
-    const io_only = b.option(
-        bool,
-        "io_only",
-        "Only expose the ztraj-io module; do not fetch zsasa or build the CLI/library",
-    ) orelse false;
+    const zbiokit_commons_dep = b.dependency("zbiokit_commons", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zbiokit_traj_mod = zbiokit_commons_dep.module("traj");
 
     // Standalone structure/trajectory I/O module (no zsasa dependency).
     const io_mod = b.addModule("ztraj-io", .{
         .root_source_file = b.path("src/io_root.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "zbiokit_traj", .module = zbiokit_traj_mod },
+        },
     });
 
-    // The ztraj-io test binary is only compiled, which checks that the module
-    // builds on its own without zsasa. Its format tests already run through
-    // the ztraj module; running them here too would race on the fixed
-    // temporary file paths those tests write under test_data/.
+    // Compile-check the standalone ztraj-io module on its own.
     const test_step = b.step("test", "Run tests");
     const io_tests = b.addTest(.{ .root_module = io_mod });
     test_step.dependOn(&io_tests.step);
 
-    if (io_only) return;
-
-    // zsasa is a lazy dependency. On the first run without it, this returns
-    // null; the build runner then fetches it and re-runs this function. The
-    // modules and artifacts below are still declared on that first pass (just
-    // without the zsasa import) so that consumers looking up `ztraj` do not
-    // fail before the fetch happens.
-    const zsasa_mod: ?*std.Build.Module = if (b.lazyDependency("zsasa", .{
+    const zsasa_mod = b.dependency("zsasa", .{
         .target = target,
         .optimize = optimize,
-    })) |dep| dep.module("zsasa") else null;
+    }).module("zsasa");
 
     // Library module (exposed to package consumers via zig fetch)
     const mod = b.addModule("ztraj", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "zbiokit_traj", .module = zbiokit_traj_mod },
+            .{ .name = "zsasa", .module = zsasa_mod },
+        },
     });
 
     // Shared library (C API for Python bindings)
@@ -56,12 +50,12 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "zbiokit_traj", .module = zbiokit_traj_mod },
+                .{ .name = "zsasa", .module = zsasa_mod },
+            },
         }),
     });
-    if (zsasa_mod) |zsasa| {
-        mod.addImport("zsasa", zsasa);
-        lib.root_module.addImport("zsasa", zsasa);
-    }
     b.installArtifact(lib);
 
     // CLI executable
@@ -107,6 +101,9 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
+            .imports = &.{
+                .{ .name = "zbiokit_traj", .module = zbiokit_traj_mod },
+            },
         }),
     });
     const install_docs = b.addInstallDirectory(.{

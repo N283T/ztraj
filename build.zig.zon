@@ -5,9 +5,12 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zsasa = .{
-            .url = "git+https://github.com/N283T/zsasa.git?ref=main#c78a20b890378750fe12e3e710dfa31666ab1b4b",
-            .hash = "zsasa-0.13.0-d7uHxOxgKQDkADgDrAVvQUggw_V4XpLQfnqBu7ITNp6T",
-            .lazy = true,
+            .url = "git+https://github.com/N283T/zsasa.git?ref=main#46778add8d39835b18a07e0c27ddd53c89fec150",
+            .hash = "zsasa-0.15.0-d7uHxMchKwBmK3EdzF_mZKoRqVyRHCLM6eNCUAw0RVTy",
+        },
+        .zbiokit_commons = .{
+            .url = "git+https://github.com/N283T/zbiokit-commons.git?ref=v0.2.1#97beaae307af3d1dc1b18726b6126d8e0ab9b735",
+            .hash = "zbiokit_commons-0.2.1-lQwT3sfRBwCDIBSD7Iy15mL3ouvLNE1BlYNLImzQmo6j",
         },
     },
     .paths = .{

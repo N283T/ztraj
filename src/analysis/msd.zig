@@ -5,7 +5,7 @@
 //! Averaged over all time origins t and (optionally) selected atoms.
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 const simd = @import("../simd/vec.zig");
 
 /// Compute MSD as a function of lag time τ.

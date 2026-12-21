@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ztraj_types = @import("../../types.zig");
+const ztraj_types = @import("zbiokit_traj").types;
 const types = @import("types.zig");
 const backbone = @import("backbone.zig");
 
