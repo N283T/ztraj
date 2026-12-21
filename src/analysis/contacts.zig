@@ -8,7 +8,7 @@
 //! - `closest_heavy`: minimum distance excluding hydrogen atoms
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 
 // ============================================================================
 // Public types

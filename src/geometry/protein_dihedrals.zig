@@ -5,7 +5,7 @@
 //! Side-chain chi angles use residue-specific atom name patterns.
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 const dihedrals = @import("dihedrals.zig");
 
 // ============================================================================

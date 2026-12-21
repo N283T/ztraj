@@ -18,8 +18,9 @@ uv run --with numpy --script validation/validate.py   # vs mdtraj; uses zig-out/
 - SoA coordinate layout (`x[]`, `y[]`, `z[]`) for SIMD.
 - f32 coordinate storage; accumulate in f64.
 - Internal units are ångströms; XTC/TRR nm→Å conversion happens only at the I/O boundary.
-- Two package modules: `ztraj` (full) and `ztraj-io` (I/O only, rooted at `src/io_root.zig`). `zsasa` is a lazy dependency; `-Dio_only=true` skips it.
+- Trajectory/topology I/O (`xtc`, `trr`, `dcd`, `nc`, `gro`, `prmtop`, `xdr`, `source`, `types`, `element`) is re-exported from `zbiokit-commons`'s `traj` module. `ztraj` keeps PDB/mmCIF parsers, geometry/analysis, CLI, and Python bindings.
+- Two package modules: `ztraj` (full) and `ztraj-io` (I/O only, rooted at `src/io_root.zig`, without `zsasa`).
 
 ## Do not
 
-- Import `zsasa` or analysis code from anything under `src/io/`. zsasa, ztopo, zinterface, zdepict and zpocket depend only on `ztraj-io`, and zsasa itself depends on `ztraj-io` while `ztraj` imports zsasa — breaking this creates a dependency cycle.
+- Import `zsasa` or analysis code from anything under `src/io/` or `src/io_root.zig` so `ztraj-io` stays standalone.

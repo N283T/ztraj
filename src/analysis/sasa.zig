@@ -10,8 +10,9 @@
 //!   lookup tables for occlusion testing. Faster for large systems.
 
 const std = @import("std");
-const types = @import("../types.zig");
-const element_mod = @import("../element.zig");
+const traj = @import("zbiokit_traj");
+const types = traj.types;
+const element_mod = traj.element;
 const zsasa = @import("zsasa");
 
 const Atoms = zsasa.types.AtomsGen(f64);

@@ -8,8 +8,10 @@
 //! `ztraj` module, so `ztraj-io` types are not interchangeable with `ztraj`
 //! types. Import one module or the other, not both.
 
-pub const types = @import("types.zig");
-pub const element = @import("element.zig");
+const traj = @import("zbiokit_traj");
+
+pub const types = traj.types;
+pub const element = traj.element;
 
 pub const pdb = io.pdb;
 pub const mmcif = io.mmcif;

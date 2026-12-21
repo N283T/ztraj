@@ -16,8 +16,9 @@
 //! - type_symbol     : element symbol
 
 const std = @import("std");
-const types = @import("../types.zig");
-const elem = @import("../element.zig");
+const traj = @import("zbiokit_traj");
+const types = traj.types;
+const elem = traj.element;
 const cif = @import("cif_tokenizer.zig");
 
 /// Error types for mmCIF parsing

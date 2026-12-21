@@ -8,7 +8,7 @@
 //! the true minimum image for highly skewed cells.
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 
 pub const PbcError = error{
     /// Box has zero or negative diagonal elements.

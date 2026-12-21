@@ -30,8 +30,9 @@
 //! - 27-31: Atom serial 5 (optional)
 
 const std = @import("std");
-const types = @import("../types.zig");
-const elem = @import("../element.zig");
+const traj = @import("zbiokit_traj");
+const types = traj.types;
+const elem = traj.element;
 
 /// Error types for PDB parsing
 pub const ParseError = error{

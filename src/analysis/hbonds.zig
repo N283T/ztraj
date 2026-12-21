@@ -9,7 +9,7 @@
 //! Reference: Baker & Hubbard (1984) Prog. Biophys. Mol. Biol. 44, 97–179.
 
 const std = @import("std");
-const types = @import("../types.zig");
+const types = @import("zbiokit_traj").types;
 
 // ============================================================================
 // Spatial cell list for acceptor lookup
