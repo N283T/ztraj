@@ -31,11 +31,13 @@ pub fn mmapFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Map
     if (size == 0) return .{ .data = &.{}, .allocator = if (is_windows) allocator else {} };
 
     if (is_windows) {
-        // Read from the already-open handle to avoid a TOCTOU re-open.
-        const data = try allocator.alloc(u8, size);
-        errdefer allocator.free(data);
-        const n = try file.readPositionalAll(io, data, 0);
-        return .{ .data = data[0..n], .allocator = allocator };
+        // Read via buffered reader with .unlimited so stat/read length
+        // divergence on Windows cannot cause a mismatched-size free in deinit()
+        // (matching zbiokit-commons/src/io/file.zig @ dfed06c).
+        var read_buf: [65536]u8 = undefined;
+        var r = file.reader(io, &read_buf);
+        const data = try r.interface.allocRemaining(allocator, .unlimited);
+        return .{ .data = data, .allocator = allocator };
     } else {
         const mapped = try std.posix.mmap(
             null,
