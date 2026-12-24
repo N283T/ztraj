@@ -5,6 +5,7 @@
 [![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig)](https://ziglang.org/)
 [![Python](https://img.shields.io/pypi/pyversions/pyztraj)](https://pypi.org/project/pyztraj/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25614922.svg)](https://doi.org/10.5281/zenodo.25614922)
 
 High-performance molecular dynamics trajectory analysis library and CLI, written in Zig with Python bindings.
 
