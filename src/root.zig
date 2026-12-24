@@ -39,6 +39,7 @@ pub const analysis = struct {
     pub const tica = @import("analysis/tica.zig");
     pub const msm = @import("analysis/msm.zig");
     pub const maniprot = @import("analysis/maniprot.zig");
+    pub const metal = @import("analysis/metal.zig");
 };
 
 pub const io = @import("io/root.zig");
@@ -68,4 +69,5 @@ test {
     _ = analysis.tica;
     _ = analysis.msm;
     _ = analysis.maniprot;
+    _ = analysis.metal;
 }

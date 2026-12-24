@@ -13,6 +13,7 @@
 const std = @import("std");
 const linalg = @import("linalg.zig");
 const tica = @import("tica.zig");
+const metal = @import("metal.zig");
 
 pub const RepresentationInput = struct {
     name: []const u8,
@@ -33,6 +34,8 @@ pub const ManiprotOptions = struct {
     /// Maximum number of frames used for O(N^2) pairwise metrics (0 = all frames;
     /// if n_frames > max_pairwise_frames, uses evenly spaced stride).
     max_pairwise_frames: usize = 400,
+    /// Compute device for dense covariance & Gram/pairwise distance matrices (auto, metal, or cpu).
+    device: metal.DeviceMode = .auto,
 };
 
 pub const ManiprotResult = struct {
@@ -88,6 +91,47 @@ pub fn pairwiseDistances(
         }
     }
     return out;
+}
+
+/// Compute upper-triangle Euclidean pairwise distances for row-major matrix X (n x d),
+/// optionally using Metal GPU Gram matrix G = Xc Xc^T.
+pub fn pairwiseDistancesWithDevice(
+    allocator: std.mem.Allocator,
+    data: []const f64,
+    n: usize,
+    d: usize,
+    device: metal.DeviceMode,
+    ctx_opt: ?*const metal.Context,
+) ![]f64 {
+    if (data.len != n * d) return error.DimensionMismatch;
+
+    if (metal.shouldUseGram(n, d, device)) {
+        var diag: metal.Diag = .{};
+        var owned_ctx: ?metal.Context = null;
+        defer if (owned_ctx) |*c| c.deinit();
+
+        const ctx_ptr: ?*const metal.Context = if (ctx_opt) |c| c else blk: {
+            if (metal.Context.open(&diag)) |c| {
+                owned_ctx = c;
+                break :blk &owned_ctx.?;
+            } else |err| {
+                if (device == .metal) return err;
+                break :blk null;
+            }
+        };
+
+        if (ctx_ptr) |ctx| {
+            if (ctx.computePairwiseDistances(allocator, data, n, d, &diag)) |dists| {
+                return dists;
+            } else |err| {
+                if (device == .metal) return err;
+            }
+        }
+    } else if (device == .metal and !metal.enabled) {
+        return error.MetalUnavailable;
+    }
+
+    return pairwiseDistances(allocator, data, n, d);
 }
 
 /// Compute k-nearest neighbor indices (excluding self) for each of `n` points
@@ -225,18 +269,48 @@ pub fn compareRepresentations(
         if (kv.len > 0) allocator.free(kv);
     };
 
+    // Open a single Metal context once across all representations when any step qualifies.
+    var metal_ctx_owned: ?metal.Context = null;
+    defer if (metal_ctx_owned) |*c| c.deinit();
+    if (opts.device != .cpu) {
+        var need_metal = false;
+        if (opts.device == .metal) {
+            if (!metal.enabled) return error.MetalUnavailable;
+            need_metal = true;
+        } else {
+            for (reps) |rep| {
+                if (metal.shouldUseCov(n_frames -| opts.lag, rep.dim, opts.device) or
+                    metal.shouldUseGram(n_sub, rep.dim, opts.device))
+                {
+                    need_metal = true;
+                    break;
+                }
+            }
+        }
+        if (need_metal) {
+            var diag: metal.Diag = .{};
+            if (metal.Context.open(&diag)) |ctx| {
+                metal_ctx_owned = ctx;
+            } else |err| {
+                if (opts.device == .metal) return err;
+            }
+        }
+    }
+    const ctx_ptr: ?*const metal.Context = if (metal_ctx_owned) |*c| c else null;
+
     for (reps, 0..) |rep, ri| {
         if (rep.data.len != n_frames * rep.dim) return error.DimensionMismatch;
         names[ri] = rep.name;
         dims[ri] = rep.dim;
 
         // 1. VAMP-2 score via TICA/VAMP on full trajectory.
-        var t_res = try tica.fitTicaFromMatrix(allocator, rep.data, n_frames, rep.dim, .{
+        var t_res = try tica.fitTicaFromMatrixWithContext(allocator, rep.data, n_frames, rep.dim, .{
             .lag = opts.lag,
             .reversible = opts.reversible,
             .epsilon = opts.epsilon,
             .vamp_dim = opts.vamp_dim,
-        });
+            .device = opts.device,
+        }, ctx_ptr);
         defer t_res.deinit();
         vamp2[ri] = t_res.vamp2;
         vamp2_nc[ri] = t_res.vamp2_nonconst;
@@ -250,7 +324,7 @@ pub fn compareRepresentations(
                 rep.data[src_t * rep.dim .. (src_t + 1) * rep.dim],
             );
         }
-        dist_vecs[ri] = try pairwiseDistances(allocator, sub_mat, n_sub, rep.dim);
+        dist_vecs[ri] = try pairwiseDistancesWithDevice(allocator, sub_mat, n_sub, rep.dim, opts.device, ctx_ptr);
         knn_vecs[ri] = try knnFromPairwise(allocator, dist_vecs[ri], n_sub, k_eff);
     }
 

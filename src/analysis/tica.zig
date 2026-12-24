@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const linalg = @import("linalg.zig");
+const metal = @import("metal.zig");
 
 /// Online single-pass accumulator for mean and sample covariance C(0).
 pub const OnlineCov = struct {
@@ -326,6 +327,12 @@ pub const PcaResult = struct {
     }
 };
 
+pub const PcaOptions = struct {
+    bessel: bool = false,
+    n_components: usize = 0,
+    device: metal.DeviceMode = .auto,
+};
+
 pub const TicaOptions = struct {
     lag: usize = 1,
     reversible: bool = true,
@@ -341,6 +348,8 @@ pub const TicaOptions = struct {
     n_components: usize = 0,
     /// Number of non-constant modes for VAMP-2 score (0 = all retained).
     vamp_dim: usize = 0,
+    /// Compute device for dense covariance accumulation (auto, metal, or cpu).
+    device: metal.DeviceMode = .auto,
 };
 
 pub const TicaResult = struct {
@@ -376,18 +385,16 @@ pub const TicaResult = struct {
     }
 };
 
-/// Fit PCA from an OnlineCov accumulator.
-pub fn fitPcaFromOnlineCov(
+/// Fit PCA from precomputed mean (dim) and symmetric covariance matrix (dim x dim).
+pub fn fitPcaFromMeanAndCov(
     allocator: std.mem.Allocator,
-    acc: *const OnlineCov,
-    bessel: bool,
+    mean_in: []const f64,
+    cov: []const f64,
+    dim: usize,
+    n_frames: usize,
     n_components: usize,
 ) !PcaResult {
-    const d = acc.dim;
-    const cov = try acc.covariance(allocator, bessel);
-    defer allocator.free(cov);
-
-    var eig = try linalg.eighSymmetric(allocator, cov, d);
+    var eig = try linalg.eighSymmetric(allocator, cov, dim);
     defer eig.deinit();
 
     var total_var: f64 = 0.0;
@@ -395,38 +402,88 @@ pub fn fitPcaFromOnlineCov(
         if (ev > 0.0) total_var += ev;
     }
 
-    const k = if (n_components == 0 or n_components > d) d else n_components;
+    const k = if (n_components == 0 or n_components > dim) dim else n_components;
 
-    const mean = try allocator.alloc(f64, d);
+    const mean = try allocator.alloc(f64, dim);
     errdefer allocator.free(mean);
-    @memcpy(mean, acc.mean);
+    @memcpy(mean, mean_in);
 
     const evals = try allocator.alloc(f64, k);
     errdefer allocator.free(evals);
     const evr = try allocator.alloc(f64, k);
     errdefer allocator.free(evr);
-    const comps = try allocator.alloc(f64, d * k);
+    const comps = try allocator.alloc(f64, dim * k);
     errdefer allocator.free(comps);
 
     for (0..k) |j| {
         const val = @max(0.0, eig.eigenvalues[j]);
         evals[j] = val;
         evr[j] = if (total_var > 0.0) val / total_var else 0.0;
-        for (0..d) |r| {
-            comps[r * k + j] = eig.eigenvectors[r * d + j];
+        for (0..dim) |r| {
+            comps[r * k + j] = eig.eigenvectors[r * dim + j];
         }
     }
 
     return .{
-        .dim = d,
+        .dim = dim,
         .n_components = k,
-        .n_frames = acc.count,
+        .n_frames = n_frames,
         .mean = mean,
         .eigenvalues = evals,
         .explained_variance_ratio = evr,
         .components = comps,
         .allocator = allocator,
     };
+}
+
+/// Fit PCA from an OnlineCov accumulator.
+pub fn fitPcaFromOnlineCov(
+    allocator: std.mem.Allocator,
+    acc: *const OnlineCov,
+    bessel: bool,
+    n_components: usize,
+) !PcaResult {
+    const cov = try acc.covariance(allocator, bessel);
+    defer allocator.free(cov);
+    return fitPcaFromMeanAndCov(allocator, acc.mean, cov, acc.dim, acc.count, n_components);
+}
+
+/// Fit PCA from a dense row-major matrix X (n_frames x dim) with device selection.
+pub fn fitPcaFromMatrixWithOptions(
+    allocator: std.mem.Allocator,
+    data: []const f64,
+    n_frames: usize,
+    dim: usize,
+    opts: PcaOptions,
+) !PcaResult {
+    if (data.len != n_frames * dim) return error.DimensionMismatch;
+    if (n_frames < 2) return error.TooFewFrames;
+
+    if (metal.shouldUseCov(n_frames, dim, opts.device)) {
+        var diag: metal.Diag = .{};
+        if (metal.Context.open(&diag)) |ctx_val| {
+            var ctx = ctx_val;
+            defer ctx.deinit();
+            if (ctx.computeCovariance(allocator, data, n_frames, dim, opts.bessel, &diag)) |gpu| {
+                defer allocator.free(gpu.mean);
+                defer allocator.free(gpu.cov);
+                return fitPcaFromMeanAndCov(allocator, gpu.mean, gpu.cov, dim, n_frames, opts.n_components);
+            } else |err| {
+                if (opts.device == .metal) return err;
+            }
+        } else |err| {
+            if (opts.device == .metal) return err;
+        }
+    } else if (opts.device == .metal and !metal.enabled) {
+        return error.MetalUnavailable;
+    }
+
+    var acc = try OnlineCov.init(allocator, dim);
+    defer acc.deinit();
+    for (0..n_frames) |t| {
+        acc.push(data[t * dim .. (t + 1) * dim]);
+    }
+    return fitPcaFromOnlineCov(allocator, &acc, opts.bessel, opts.n_components);
 }
 
 /// Fit PCA from a dense row-major matrix X (n_frames x dim).
@@ -438,15 +495,11 @@ pub fn fitPcaFromMatrix(
     bessel: bool,
     n_components: usize,
 ) !PcaResult {
-    if (data.len != n_frames * dim) return error.DimensionMismatch;
-    if (n_frames < 2) return error.TooFewFrames;
-
-    var acc = try OnlineCov.init(allocator, dim);
-    defer acc.deinit();
-    for (0..n_frames) |t| {
-        acc.push(data[t * dim .. (t + 1) * dim]);
-    }
-    return fitPcaFromOnlineCov(allocator, &acc, bessel, n_components);
+    return fitPcaFromMatrixWithOptions(allocator, data, n_frames, dim, .{
+        .bessel = bessel,
+        .n_components = n_components,
+        .device = .auto,
+    });
 }
 
 /// Fit reversible or non-reversible TICA from precomputed CovSummary.
@@ -631,16 +684,55 @@ pub fn fitTicaFromCov(
     }
 }
 
-/// Fit TICA from a dense row-major matrix X (n_frames x dim).
-pub fn fitTicaFromMatrix(
+/// Fit TICA from a dense row-major matrix X (n_frames x dim), optionally reusing a Metal context.
+pub fn fitTicaFromMatrixWithContext(
     allocator: std.mem.Allocator,
     data: []const f64,
     n_frames: usize,
     dim: usize,
     opts: TicaOptions,
+    ctx_opt: ?*const metal.Context,
 ) !TicaResult {
     if (data.len != n_frames * dim) return error.DimensionMismatch;
     if (n_frames <= opts.lag + 1) return error.TooFewFrames;
+
+    if (metal.shouldUseCov(n_frames - opts.lag, dim, opts.device)) {
+        var diag: metal.Diag = .{};
+        var owned_ctx: ?metal.Context = null;
+        defer if (owned_ctx) |*c| c.deinit();
+
+        const ctx_ptr: ?*const metal.Context = if (ctx_opt) |c| c else blk: {
+            if (metal.Context.open(&diag)) |c| {
+                owned_ctx = c;
+                break :blk &owned_ctx.?;
+            } else |err| {
+                if (opts.device == .metal) return err;
+                break :blk null;
+            }
+        };
+
+        if (ctx_ptr) |ctx| {
+            if (ctx.computeLaggedCov(allocator, data, n_frames, dim, opts.lag, opts.reversible, opts.bessel, &diag)) |gpu| {
+                var cov = CovSummary{
+                    .dim = dim,
+                    .pair_count = gpu.pair_count,
+                    .reversible = opts.reversible,
+                    .mean0 = gpu.mean0,
+                    .mean1 = gpu.mean1,
+                    .c00 = gpu.c00,
+                    .c11 = gpu.c11,
+                    .c01 = gpu.c01,
+                    .allocator = allocator,
+                };
+                defer cov.deinit();
+                return fitTicaFromCov(allocator, &cov, opts);
+            } else |err| {
+                if (opts.device == .metal) return err;
+            }
+        }
+    } else if (opts.device == .metal and !metal.enabled) {
+        return error.MetalUnavailable;
+    }
 
     var acc = try LaggedCovAccumulator.init(allocator, dim, opts.lag);
     defer acc.deinit();
@@ -651,6 +743,17 @@ pub fn fitTicaFromMatrix(
     var cov = try acc.finalize(allocator, opts.reversible, opts.bessel);
     defer cov.deinit();
     return fitTicaFromCov(allocator, &cov, opts);
+}
+
+/// Fit TICA from a dense row-major matrix X (n_frames x dim).
+pub fn fitTicaFromMatrix(
+    allocator: std.mem.Allocator,
+    data: []const f64,
+    n_frames: usize,
+    dim: usize,
+    opts: TicaOptions,
+) !TicaResult {
+    return fitTicaFromMatrixWithContext(allocator, data, n_frames, dim, opts, null);
 }
 
 /// Project feature matrix X (n_frames x dim) using mean (dim) and components (dim x n_comp).

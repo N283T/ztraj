@@ -121,6 +121,8 @@ pub const Args = struct {
     include_proj: bool = false,
     /// Optional CSV matrix input for PCA/TICA (bypasses topology/trajectory featurization).
     csv_input: bool = false,
+    /// Compute device for dense dynamics matrices in PCA/TICA/ManiProt (auto, metal, cpu).
+    device: ztraj.analysis.metal.DeviceMode = .auto,
 };
 
 // ============================================================================
@@ -176,10 +178,12 @@ pub fn printUsage(prog: []const u8) void {
         \\  pca/tica  --features <ca-dist|torsions|orient|coords> --lag <n> --components <n>
         \\            --reversible | --non-reversible --reg <none|tikhonov|lw> --reg-val <f>
         \\            --eps <f> --rel-eps --bessel --vamp-dim <n> --proj --csv-input
+        \\            --device <auto|metal|cpu>
         \\  msm       --features <kind> --lag <n> --clusters <n> --seed <n> --ck-lags <1,2,...>
         \\            --reversible | --non-reversible --proj --csv-input
         \\  maniprot  --reps <ca-dist,torsions,orient,coords> --lag <n> --knn <n>
         \\            --max-pairwise <n> --no-omega --orient-ref <first|mean>
+        \\            --device <auto|metal|cpu>
         \\
         \\Examples:
         \\  {s} rmsd traj.xtc --top top.pdb --ref 0 --select backbone
@@ -205,6 +209,7 @@ pub const ParseArgsError = error{
     UnknownFlag,
     MissingValue,
     InvalidFormat,
+    InvalidDevice,
     InvalidNumber,
 };
 
@@ -405,6 +410,10 @@ pub fn parseArgs(raw: []const []const u8) ParseArgsError!Args {
             args.include_proj = true;
         } else if (std.mem.eql(u8, arg, "--csv-input")) {
             args.csv_input = true;
+        } else if (std.mem.eql(u8, arg, "--device")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.device = ztraj.analysis.metal.DeviceMode.parse(raw[i]) catch return ParseArgsError.InvalidDevice;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseArgsError.UnknownFlag;
         } else {

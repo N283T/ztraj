@@ -1745,7 +1745,11 @@ pub fn runPca(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
     if (args.csv_input) {
         mat_opt = try loadMatrixCsv(io, allocator, args.traj_path);
         const m = mat_opt.?;
-        res = try analysis.tica.fitPcaFromMatrix(allocator, m.data, m.rows, m.cols, args.bessel, args.n_components);
+        res = try analysis.tica.fitPcaFromMatrixWithOptions(allocator, m.data, m.rows, m.cols, .{
+            .bessel = args.bessel,
+            .n_components = args.n_components,
+            .device = args.device,
+        });
     } else {
         const kind = try analysis.features.FeatureKind.parse(args.features);
         const top_path = args.top_path orelse args.traj_path;
@@ -1760,7 +1764,10 @@ pub fn runPca(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         });
         defer plan.deinit();
 
-        if (!args.include_proj and !(kind == .orient and orient_ref == .intrinsic_mean)) {
+        const prefer_matrix = args.include_proj or (kind == .orient and orient_ref == .intrinsic_mean) or
+            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device);
+
+        if (!prefer_matrix) {
             var acc = try analysis.tica.OnlineCov.init(allocator, plan.dim);
             defer acc.deinit();
             const Cb = struct {
@@ -1774,7 +1781,11 @@ pub fn runPca(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         } else {
             mat_opt = try loadFeatureMatrixForCli(io, allocator, args, kind);
             const m = mat_opt.?;
-            res = try analysis.tica.fitPcaFromMatrix(allocator, m.data, m.rows, m.cols, args.bessel, args.n_components);
+            res = try analysis.tica.fitPcaFromMatrixWithOptions(allocator, m.data, m.rows, m.cols, .{
+                .bessel = args.bessel,
+                .n_components = args.n_components,
+                .device = args.device,
+            });
         }
     }
     defer res.deinit();
@@ -1823,6 +1834,7 @@ pub fn runTica(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         .bessel = args.bessel,
         .n_components = args.n_components,
         .vamp_dim = args.vamp_dim,
+        .device = args.device,
     };
 
     var res: analysis.tica.TicaResult = undefined;
@@ -1847,7 +1859,10 @@ pub fn runTica(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         });
         defer plan.deinit();
 
-        if (!args.include_proj and !(kind == .orient and orient_ref == .intrinsic_mean)) {
+        const prefer_matrix = args.include_proj or (kind == .orient and orient_ref == .intrinsic_mean) or
+            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device);
+
+        if (!prefer_matrix) {
             var acc = try analysis.tica.LaggedCovAccumulator.init(allocator, plan.dim, args.lag);
             defer acc.deinit();
             const Cb = struct {
@@ -2069,6 +2084,7 @@ pub fn runManiprot(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         .epsilon = args.eps,
         .k_neighbors = args.knn,
         .max_pairwise_frames = args.max_pairwise,
+        .device = args.device,
     });
     defer res.deinit();
 
