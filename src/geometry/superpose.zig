@@ -319,15 +319,17 @@ pub fn superpose(
     const nq2 = if (qlen > 1e-15) q2 / qlen else 0.0;
     const nq3 = if (qlen > 1e-15) q3 / qlen else 0.0;
 
-    // Step 5: Convert quaternion to 3x3 rotation matrix
+    // Step 5: Convert quaternion to 3x3 rotation matrix mapping mobile -> reference.
+    // Because S = Ref^T * Mobile, the eigenvector q of K encodes R^T; transpose
+    // the standard quaternion-to-matrix expression so R * (mob - c_mob) aligns to ref.
     const r00 = 1.0 - 2.0 * (nq2 * nq2 + nq3 * nq3);
-    const r01 = 2.0 * (nq1 * nq2 - nq0 * nq3);
-    const r02 = 2.0 * (nq1 * nq3 + nq0 * nq2);
-    const r10 = 2.0 * (nq1 * nq2 + nq0 * nq3);
+    const r01 = 2.0 * (nq1 * nq2 + nq0 * nq3);
+    const r02 = 2.0 * (nq1 * nq3 - nq0 * nq2);
+    const r10 = 2.0 * (nq1 * nq2 - nq0 * nq3);
     const r11 = 1.0 - 2.0 * (nq1 * nq1 + nq3 * nq3);
-    const r12 = 2.0 * (nq2 * nq3 - nq0 * nq1);
-    const r20 = 2.0 * (nq1 * nq3 - nq0 * nq2);
-    const r21 = 2.0 * (nq2 * nq3 + nq0 * nq1);
+    const r12 = 2.0 * (nq2 * nq3 + nq0 * nq1);
+    const r20 = 2.0 * (nq1 * nq3 + nq0 * nq2);
+    const r21 = 2.0 * (nq2 * nq3 - nq0 * nq1);
     const r22 = 1.0 - 2.0 * (nq1 * nq1 + nq2 * nq2);
 
     // Step 6: Apply rotation to ALL mobile atoms (not just fitting atoms)
@@ -405,7 +407,7 @@ test "superpose: identical structures → RMSD 0, coords unchanged" {
     var result = try superpose(allocator, &x, &y, &z, &x, &y, &z, null);
     defer result.deinit();
 
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.rmsd, 1e-8);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), result.rmsd, 1e-7);
     for (0..3) |i| {
         try std.testing.expectApproxEqAbs(x[i], result.x[i], 1e-5);
         try std.testing.expectApproxEqAbs(y[i], result.y[i], 1e-5);

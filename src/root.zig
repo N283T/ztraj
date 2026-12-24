@@ -34,6 +34,11 @@ pub const analysis = struct {
     pub const native_contacts = @import("analysis/native_contacts.zig");
     pub const msd = @import("analysis/msd.zig");
     pub const pca = @import("analysis/pca.zig");
+    pub const linalg = @import("analysis/linalg.zig");
+    pub const features = @import("analysis/features.zig");
+    pub const tica = @import("analysis/tica.zig");
+    pub const msm = @import("analysis/msm.zig");
+    pub const maniprot = @import("analysis/maniprot.zig");
 };
 
 pub const io = @import("io/root.zig");
@@ -57,4 +62,10 @@ test {
     _ = io.trr;
     _ = io.source;
     _ = io.mmcif;
+    _ = geometry.superpose;
+    _ = analysis.linalg;
+    _ = analysis.features;
+    _ = analysis.tica;
+    _ = analysis.msm;
+    _ = analysis.maniprot;
 }

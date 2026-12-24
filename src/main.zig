@@ -70,6 +70,10 @@ pub fn main(init: std.process.Init) !void {
         .chi => runners.runChi(io, allocator, args),
         .summary => runners.runSummary(io, allocator, args),
         .convert => runners.runConvert(io, allocator, args),
+        .pca => runners.runPca(io, allocator, args),
+        .tica => runners.runTica(io, allocator, args),
+        .msm => runners.runMsm(io, allocator, args),
+        .maniprot => runners.runManiprot(io, allocator, args),
     };
 
     result catch |err| {

@@ -1603,3 +1603,500 @@ pub fn runConvert(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         });
     }
 }
+
+// ============================================================================
+// Dynamics helpers (PCA, TICA, MSM, ManiProt)
+// ============================================================================
+
+fn writeJsonFloat(w: *std.Io.Writer, v: f64) !void {
+    if (std.math.isNan(v) or std.math.isInf(v)) {
+        try w.writeAll("null");
+    } else {
+        try w.print("{d:.12}", .{v});
+    }
+}
+
+fn writeJsonFloatSlice(w: *std.Io.Writer, values: []const f64) !void {
+    try w.writeByte('[');
+    for (values, 0..) |v, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeJsonFloat(w, v);
+    }
+    try w.writeByte(']');
+}
+
+fn writeJsonMatrix(w: *std.Io.Writer, mat: []const f64, rows: usize, cols: usize) !void {
+    try w.writeByte('[');
+    for (0..rows) |r| {
+        if (r > 0) try w.writeAll(", ");
+        try writeJsonFloatSlice(w, mat[r * cols .. (r + 1) * cols]);
+    }
+    try w.writeByte(']');
+}
+
+fn parseReg(args: Args) !analysis.linalg.Regularization {
+    if (std.mem.eql(u8, args.reg, "none")) return .none;
+    if (std.mem.eql(u8, args.reg, "tikhonov")) return .{ .tikhonov = args.reg_val };
+    if (std.mem.eql(u8, args.reg, "lw") or std.mem.eql(u8, args.reg, "ledoit-wolf")) {
+        return .{ .ledoit_wolf_fixed = args.reg_val };
+    }
+    return error.InvalidRegularization;
+}
+
+fn parseOrientRef(s: []const u8) !analysis.features.OrientRefMode {
+    if (std.mem.eql(u8, s, "first") or std.mem.eql(u8, s, "first_frame")) return .first_frame;
+    if (std.mem.eql(u8, s, "mean") or std.mem.eql(u8, s, "intrinsic_mean")) return .intrinsic_mean;
+    return error.InvalidOrientRef;
+}
+
+const LoadedMatrix = struct {
+    data: []f64,
+    rows: usize,
+    cols: usize,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *LoadedMatrix) void {
+        self.allocator.free(self.data);
+    }
+};
+
+fn loadMatrixCsv(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !LoadedMatrix {
+    const content = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(512 * 1024 * 1024));
+    defer allocator.free(content);
+
+    var values = std.ArrayList(f64).empty;
+    errdefer values.deinit(allocator);
+
+    var rows: usize = 0;
+    var cols: usize = 0;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+
+        var row_cols: usize = 0;
+        var tok = std.mem.tokenizeAny(u8, line, ", \t");
+        while (tok.next()) |field| {
+            const v = try std.fmt.parseFloat(f64, field);
+            try values.append(allocator, v);
+            row_cols += 1;
+        }
+        if (row_cols == 0) continue;
+        if (cols == 0) {
+            cols = row_cols;
+        } else if (row_cols != cols) {
+            return error.RaggedCsvMatrix;
+        }
+        rows += 1;
+    }
+
+    if (rows == 0 or cols == 0) return error.EmptyMatrix;
+    return .{
+        .data = try values.toOwnedSlice(allocator),
+        .rows = rows,
+        .cols = cols,
+        .allocator = allocator,
+    };
+}
+
+fn loadFeatureMatrixForCli(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    args: Args,
+    kind: analysis.features.FeatureKind,
+) !LoadedMatrix {
+    const top_path = args.top_path orelse args.traj_path;
+    var parsed = try loader.loadTopology(io, allocator, top_path);
+    defer parsed.deinit();
+
+    const orient_ref = try parseOrientRef(args.orient_ref);
+    var plan = try analysis.features.FeaturePlan.init(allocator, parsed.topology, kind, .{
+        .min_seq_sep = args.min_sep,
+        .include_omega = args.include_omega,
+        .orient_ref_mode = orient_ref,
+    });
+    defer plan.deinit();
+
+    const frames = try loader.loadAllFrames(io, allocator, args.traj_path, parsed.topology.atoms.len, std.Progress.Node.none);
+    defer {
+        for (frames) |*f| @constCast(f).deinit();
+        allocator.free(frames);
+    }
+
+    const mat = try analysis.features.extractMatrix(allocator, &plan, frames);
+    return .{
+        .data = mat,
+        .rows = frames.len,
+        .cols = plan.dim,
+        .allocator = allocator,
+    };
+}
+
+// ============================================================================
+// Subcommand: pca
+// ============================================================================
+
+pub fn runPca(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
+    const feat_label = if (args.csv_input) "csv" else args.features;
+    var res: analysis.tica.PcaResult = undefined;
+    var mat_opt: ?LoadedMatrix = null;
+    defer if (mat_opt) |*m| m.deinit();
+
+    if (args.csv_input) {
+        mat_opt = try loadMatrixCsv(io, allocator, args.traj_path);
+        const m = mat_opt.?;
+        res = try analysis.tica.fitPcaFromMatrix(allocator, m.data, m.rows, m.cols, args.bessel, args.n_components);
+    } else {
+        const kind = try analysis.features.FeatureKind.parse(args.features);
+        const top_path = args.top_path orelse args.traj_path;
+        var parsed = try loader.loadTopology(io, allocator, top_path);
+        defer parsed.deinit();
+
+        const orient_ref = try parseOrientRef(args.orient_ref);
+        var plan = try analysis.features.FeaturePlan.init(allocator, parsed.topology, kind, .{
+            .min_seq_sep = args.min_sep,
+            .include_omega = args.include_omega,
+            .orient_ref_mode = orient_ref,
+        });
+        defer plan.deinit();
+
+        if (!args.include_proj and !(kind == .orient and orient_ref == .intrinsic_mean)) {
+            var acc = try analysis.tica.OnlineCov.init(allocator, plan.dim);
+            defer acc.deinit();
+            const Cb = struct {
+                acc: *analysis.tica.OnlineCov,
+                fn onFrame(ctx: @This(), _: usize, feat: []const f64) anyerror!void {
+                    ctx.acc.push(feat);
+                }
+            };
+            _ = try analysis.features.streamTrajectory(io, allocator, args.traj_path, parsed.topology, &plan, Cb{ .acc = &acc }, Cb.onFrame);
+            res = try analysis.tica.fitPcaFromOnlineCov(allocator, &acc, args.bessel, args.n_components);
+        } else {
+            mat_opt = try loadFeatureMatrixForCli(io, allocator, args, kind);
+            const m = mat_opt.?;
+            res = try analysis.tica.fitPcaFromMatrix(allocator, m.data, m.rows, m.cols, args.bessel, args.n_components);
+        }
+    }
+    defer res.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    try w.print(
+        "{{\n  \"method\": \"pca\",\n  \"features\": \"{s}\",\n  \"n_frames\": {d},\n  \"dim\": {d},\n  \"n_components\": {d},\n  \"eigenvalues\": ",
+        .{ feat_label, res.n_frames, res.dim, res.n_components },
+    );
+    try writeJsonFloatSlice(w, res.eigenvalues);
+    try w.writeAll(",\n  \"explained_variance_ratio\": ");
+    try writeJsonFloatSlice(w, res.explained_variance_ratio);
+    try w.writeAll(",\n  \"mean\": ");
+    try writeJsonFloatSlice(w, res.mean);
+    if (args.include_proj) {
+        if (mat_opt == null) {
+            const kind = try analysis.features.FeatureKind.parse(args.features);
+            mat_opt = try loadFeatureMatrixForCli(io, allocator, args, kind);
+        }
+        const m = mat_opt.?;
+        const proj = try analysis.tica.projectMatrix(allocator, m.data, m.rows, m.cols, res.mean, res.components, res.n_components);
+        defer allocator.free(proj);
+        try w.writeAll(",\n  \"projections\": ");
+        try writeJsonMatrix(w, proj, m.rows, res.n_components);
+    }
+    try w.writeAll("\n}\n");
+    try flushOutput(io, aw.written(), args.output_path);
+}
+
+// ============================================================================
+// Subcommand: tica
+// ============================================================================
+
+pub fn runTica(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
+    const feat_label = if (args.csv_input) "csv" else args.features;
+    const reg = try parseReg(args);
+    const tica_opts = analysis.tica.TicaOptions{
+        .lag = args.lag,
+        .reversible = args.reversible,
+        .epsilon = args.eps,
+        .relative_eps = args.rel_eps,
+        .reg = reg,
+        .bessel = args.bessel,
+        .n_components = args.n_components,
+        .vamp_dim = args.vamp_dim,
+    };
+
+    var res: analysis.tica.TicaResult = undefined;
+    var mat_opt: ?LoadedMatrix = null;
+    defer if (mat_opt) |*m| m.deinit();
+
+    if (args.csv_input) {
+        mat_opt = try loadMatrixCsv(io, allocator, args.traj_path);
+        const m = mat_opt.?;
+        res = try analysis.tica.fitTicaFromMatrix(allocator, m.data, m.rows, m.cols, tica_opts);
+    } else {
+        const kind = try analysis.features.FeatureKind.parse(args.features);
+        const top_path = args.top_path orelse args.traj_path;
+        var parsed = try loader.loadTopology(io, allocator, top_path);
+        defer parsed.deinit();
+
+        const orient_ref = try parseOrientRef(args.orient_ref);
+        var plan = try analysis.features.FeaturePlan.init(allocator, parsed.topology, kind, .{
+            .min_seq_sep = args.min_sep,
+            .include_omega = args.include_omega,
+            .orient_ref_mode = orient_ref,
+        });
+        defer plan.deinit();
+
+        if (!args.include_proj and !(kind == .orient and orient_ref == .intrinsic_mean)) {
+            var acc = try analysis.tica.LaggedCovAccumulator.init(allocator, plan.dim, args.lag);
+            defer acc.deinit();
+            const Cb = struct {
+                acc: *analysis.tica.LaggedCovAccumulator,
+                fn onFrame(ctx: @This(), _: usize, feat: []const f64) anyerror!void {
+                    ctx.acc.push(feat);
+                }
+            };
+            _ = try analysis.features.streamTrajectory(io, allocator, args.traj_path, parsed.topology, &plan, Cb{ .acc = &acc }, Cb.onFrame);
+            var cov = try acc.finalize(allocator, args.reversible, args.bessel);
+            defer cov.deinit();
+            res = try analysis.tica.fitTicaFromCov(allocator, &cov, tica_opts);
+        } else {
+            mat_opt = try loadFeatureMatrixForCli(io, allocator, args, kind);
+            const m = mat_opt.?;
+            res = try analysis.tica.fitTicaFromMatrix(allocator, m.data, m.rows, m.cols, tica_opts);
+        }
+    }
+    defer res.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    try w.print(
+        "{{\n  \"method\": \"tica\",\n  \"features\": \"{s}\",\n  \"lag\": {d},\n  \"reversible\": {},\n  \"pair_count\": {d},\n  \"dim\": {d},\n  \"rank\": {d},\n  \"n_components\": {d},\n  \"vamp2\": ",
+        .{ feat_label, res.lag, res.reversible, res.pair_count, res.dim, res.rank, res.n_components },
+    );
+    try writeJsonFloat(w, res.vamp2);
+    try w.writeAll(",\n  \"vamp2_nonconst\": ");
+    try writeJsonFloat(w, res.vamp2_nonconst);
+    try w.writeAll(",\n  \"eigenvalues\": ");
+    try writeJsonFloatSlice(w, res.eigenvalues);
+    try w.writeAll(",\n  \"singular_values\": ");
+    try writeJsonFloatSlice(w, res.singular_values);
+    try w.writeAll(",\n  \"timescales\": ");
+    try writeJsonFloatSlice(w, res.timescales);
+    if (args.include_proj) {
+        if (mat_opt == null) {
+            const kind = try analysis.features.FeatureKind.parse(args.features);
+            mat_opt = try loadFeatureMatrixForCli(io, allocator, args, kind);
+        }
+        const m = mat_opt.?;
+        const proj = try analysis.tica.projectMatrix(allocator, m.data, m.rows, m.cols, res.mean0, res.components, res.n_components);
+        defer allocator.free(proj);
+        try w.writeAll(",\n  \"projections\": ");
+        try writeJsonMatrix(w, proj, m.rows, res.n_components);
+    }
+    try w.writeAll("\n}\n");
+    try flushOutput(io, aw.written(), args.output_path);
+}
+
+// ============================================================================
+// Subcommand: msm
+// ============================================================================
+
+fn parseCkLags(allocator: std.mem.Allocator, spec: []const u8) ![]usize {
+    var list = std.ArrayList(usize).empty;
+    errdefer list.deinit(allocator);
+    var tok = std.mem.tokenizeScalar(u8, spec, ',');
+    while (tok.next()) |t| {
+        const trimmed = std.mem.trim(u8, t, " \t");
+        if (trimmed.len == 0) continue;
+        try list.append(allocator, try std.fmt.parseInt(usize, trimmed, 10));
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn runMsm(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
+    var dtraj_opt: ?[]u32 = null;
+    defer if (dtraj_opt) |d| allocator.free(d);
+    var n_states: usize = args.n_clusters;
+    const feat_label = if (args.csv_input) "csv" else args.features;
+
+    if (args.csv_input) {
+        var mat = try loadMatrixCsv(io, allocator, args.traj_path);
+        defer mat.deinit();
+        if (mat.cols == 1) {
+            // Single-column CSV treated directly as integer discrete trajectory.
+            const dtraj = try allocator.alloc(u32, mat.rows);
+            var max_s: u32 = 0;
+            for (mat.data, 0..) |v, i| {
+                const s: u32 = @intFromFloat(@round(v));
+                dtraj[i] = s;
+                if (s > max_s) max_s = s;
+            }
+            dtraj_opt = dtraj;
+            n_states = @as(usize, max_s) + 1;
+        } else {
+            var km = try analysis.msm.kmeansPlusPlus(allocator, mat.data, mat.rows, mat.cols, args.n_clusters, args.max_iter, args.seed);
+            defer km.deinit();
+            const dtraj = try allocator.alloc(u32, km.labels.len);
+            @memcpy(dtraj, km.labels);
+            dtraj_opt = dtraj;
+            n_states = args.n_clusters;
+        }
+    } else {
+        const kind = try analysis.features.FeatureKind.parse(args.features);
+        var mat = try loadFeatureMatrixForCli(io, allocator, args, kind);
+        defer mat.deinit();
+        var km = try analysis.msm.kmeansPlusPlus(allocator, mat.data, mat.rows, mat.cols, args.n_clusters, args.max_iter, args.seed);
+        defer km.deinit();
+        const dtraj = try allocator.alloc(u32, km.labels.len);
+        @memcpy(dtraj, km.labels);
+        dtraj_opt = dtraj;
+        n_states = args.n_clusters;
+    }
+
+    const dtraj = dtraj_opt.?;
+    var msm_res = try analysis.msm.fitMsmFromDtraj(allocator, dtraj, n_states, .{
+        .lag = args.lag,
+        .reversible = args.reversible,
+        .max_iter = 10_000,
+        .tol = 1e-12,
+    });
+    defer msm_res.deinit();
+
+    const ck_lags = try parseCkLags(allocator, args.ck_lags);
+    defer allocator.free(ck_lags);
+    const ck = try analysis.msm.chapmanKolmogorov(allocator, dtraj, &msm_res, ck_lags);
+    defer allocator.free(ck);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    try w.print(
+        "{{\n  \"method\": \"msm\",\n  \"features\": \"{s}\",\n  \"lag\": {d},\n  \"reversible\": {},\n  \"n_states_total\": {d},\n  \"n_active\": {d},\n  \"active_set\": [",
+        .{ feat_label, msm_res.lag, msm_res.reversible, msm_res.n_states_total, msm_res.n_active },
+    );
+    for (msm_res.active_set, 0..) |s, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{d}", .{s});
+    }
+    try w.writeAll("],\n  \"stationary_dist\": ");
+    try writeJsonFloatSlice(w, msm_res.stationary_dist);
+    try w.writeAll(",\n  \"eigenvalues\": ");
+    try writeJsonFloatSlice(w, msm_res.eigenvalues);
+    try w.writeAll(",\n  \"timescales\": ");
+    try writeJsonFloatSlice(w, msm_res.timescales);
+    try w.writeAll(",\n  \"transition_matrix\": ");
+    try writeJsonMatrix(w, msm_res.transition_matrix, msm_res.n_active, msm_res.n_active);
+    try w.writeAll(",\n  \"mfpt_matrix\": ");
+    try writeJsonMatrix(w, msm_res.mfpt_matrix, msm_res.n_active, msm_res.n_active);
+    try w.writeAll(",\n  \"ck_test\": [");
+    for (ck, 0..) |entry, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{{\"multiple\": {d}, \"frobenius_error\": ", .{entry.multiple});
+        try writeJsonFloat(w, entry.frobenius_error);
+        try w.writeAll(", \"max_abs_error\": ");
+        try writeJsonFloat(w, entry.max_abs_error);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+    if (args.include_proj) {
+        try w.writeAll(",\n  \"dtraj\": [");
+        for (dtraj, 0..) |s, i| {
+            if (i > 0) try w.writeAll(", ");
+            try w.print("{d}", .{s});
+        }
+        try w.writeByte(']');
+    }
+    try w.writeAll("\n}\n");
+    try flushOutput(io, aw.written(), args.output_path);
+}
+
+// ============================================================================
+// Subcommand: maniprot
+// ============================================================================
+
+pub fn runManiprot(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
+    const top_path = args.top_path orelse args.traj_path;
+    var parsed = try loader.loadTopology(io, allocator, top_path);
+    defer parsed.deinit();
+
+    const frames = try loader.loadAllFrames(io, allocator, args.traj_path, parsed.topology.atoms.len, std.Progress.Node.none);
+    defer {
+        for (frames) |*f| @constCast(f).deinit();
+        allocator.free(frames);
+    }
+
+    const orient_ref = try parseOrientRef(args.orient_ref);
+
+    var rep_names = std.ArrayList([]const u8).empty;
+    defer rep_names.deinit(allocator);
+    var rep_mats = std.ArrayList([]f64).empty;
+    defer {
+        for (rep_mats.items) |m| allocator.free(m);
+        rep_mats.deinit(allocator);
+    }
+    var rep_inputs = std.ArrayList(analysis.maniprot.RepresentationInput).empty;
+    defer rep_inputs.deinit(allocator);
+
+    var tok = std.mem.tokenizeScalar(u8, args.reps, ',');
+    while (tok.next()) |raw_name| {
+        const trimmed = std.mem.trim(u8, raw_name, " \t");
+        if (trimmed.len == 0) continue;
+        const kind = try analysis.features.FeatureKind.parse(trimmed);
+        var plan = try analysis.features.FeaturePlan.init(allocator, parsed.topology, kind, .{
+            .min_seq_sep = args.min_sep,
+            .include_omega = args.include_omega,
+            .orient_ref_mode = orient_ref,
+        });
+        defer plan.deinit();
+        const mat = try analysis.features.extractMatrix(allocator, &plan, frames);
+        try rep_mats.append(allocator, mat);
+        try rep_names.append(allocator, kind.name());
+        try rep_inputs.append(allocator, .{
+            .name = kind.name(),
+            .data = mat,
+            .dim = plan.dim,
+        });
+    }
+
+    var res = try analysis.maniprot.compareRepresentations(allocator, rep_inputs.items, frames.len, .{
+        .lag = args.lag,
+        .reversible = args.reversible,
+        .vamp_dim = args.vamp_dim,
+        .epsilon = args.eps,
+        .k_neighbors = args.knn,
+        .max_pairwise_frames = args.max_pairwise,
+    });
+    defer res.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+
+    try w.print(
+        "{{\n  \"method\": \"maniprot\",\n  \"lag\": {d},\n  \"n_frames\": {d},\n  \"n_pairwise_frames\": {d},\n  \"k_neighbors\": {d},\n  \"representations\": [",
+        .{ args.lag, res.n_frames, res.n_pairwise_frames, res.k_neighbors },
+    );
+    for (res.names, 0..) |name, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("\"{s}\"", .{name});
+    }
+    try w.writeAll("],\n  \"dims\": [");
+    for (res.dims, 0..) |d, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{d}", .{d});
+    }
+    try w.writeAll("],\n  \"vamp2\": ");
+    try writeJsonFloatSlice(w, res.vamp2);
+    try w.writeAll(",\n  \"vamp2_nonconst\": ");
+    try writeJsonFloatSlice(w, res.vamp2_nonconst);
+    try w.writeAll(",\n  \"knn_jaccard\": ");
+    try writeJsonMatrix(w, res.knn_jaccard, res.n_reps, res.n_reps);
+    try w.writeAll(",\n  \"mantel_spearman\": ");
+    try writeJsonMatrix(w, res.mantel_spearman, res.n_reps, res.n_reps);
+    try w.writeAll("\n}\n");
+    try flushOutput(io, aw.written(), args.output_path);
+}

@@ -29,6 +29,10 @@ pub const Subcommand = enum {
     chi,
     summary,
     convert,
+    pca,
+    tica,
+    msm,
+    maniprot,
 };
 
 // ============================================================================
@@ -73,6 +77,50 @@ pub const Args = struct {
     contacts_cutoff: f32 = 5.0,
     /// Number of threads (0 = auto-detect CPU count).
     n_threads: usize = 0,
+    /// Dynamics/ManiProt feature kind ("ca-dist", "torsions", "orient", "coords").
+    features: []const u8 = "ca-dist",
+    /// Comma-separated representations for maniprot.
+    reps: []const u8 = "ca-dist,torsions,orient,coords",
+    /// Lag time in frames for TICA/MSM/ManiProt.
+    lag: usize = 1,
+    /// Number of components for PCA/TICA (0 = all).
+    n_components: usize = 2,
+    /// Number of k-means++ clusters for MSM.
+    n_clusters: usize = 10,
+    /// Deterministic RNG seed for k-means++.
+    seed: u64 = 42,
+    /// Reversible estimator toggle for TICA/MSM/ManiProt.
+    reversible: bool = true,
+    /// Covariance regularization ("none", "tikhonov", "lw").
+    reg: []const u8 = "none",
+    /// Regularization strength (lambda for tikhonov, alpha for lw).
+    reg_val: f64 = 1e-6,
+    /// Whitening eigenvalue cutoff.
+    eps: f64 = 1e-6,
+    /// Relative eigenvalue cutoff (eps * max_eval).
+    rel_eps: bool = false,
+    /// Use Bessel correction for covariance estimation.
+    bessel: bool = false,
+    /// Number of non-constant modes for VAMP-2 score (0 = all).
+    vamp_dim: usize = 0,
+    /// Number of neighbors for ManiProt kNN Jaccard J_k.
+    knn: usize = 10,
+    /// Max frames for O(N^2) pairwise metrics in ManiProt (0 = all).
+    max_pairwise: usize = 400,
+    /// Minimum sequence separation for ca-dist features.
+    min_sep: usize = 1,
+    /// Include omega torsion in torsions features.
+    include_omega: bool = true,
+    /// Reference mode for SO(3) orient features ("first" or "mean").
+    orient_ref: []const u8 = "first",
+    /// Comma-separated integer multiples for Chapman-Kolmogorov test.
+    ck_lags: []const u8 = "1,2,3,4,5",
+    /// Max iterations for k-means++.
+    max_iter: usize = 200,
+    /// Include per-frame projections / discrete trajectory in JSON output.
+    include_proj: bool = false,
+    /// Optional CSV matrix input for PCA/TICA (bypasses topology/trajectory featurization).
+    csv_input: bool = false,
 };
 
 // ============================================================================
@@ -105,6 +153,10 @@ pub fn printUsage(prog: []const u8) void {
         \\  chi         Side-chain chi dihedral angles per residue
         \\  summary     Show structure/trajectory summary (atoms, residues, chains, box)
         \\  convert     Convert between structure formats (PDB, GRO)
+        \\  pca         Streaming PCA (eigenvalues, explained variance, projections)
+        \\  tica        Streaming TICA (reversible/non-reversible, timescales, VAMP-2)
+        \\  msm         Markov State Model (k-means++, reversible MLE, pi, T, CK, MFPT)
+        \\  maniprot    Compare representations via VAMP-2, kNN J_k, and Mantel Spearman
         \\
         \\Common options:
         \\  --top <file>           Topology file (PDB or mmCIF); required unless traj is PDB/CIF
@@ -121,6 +173,13 @@ pub fn printUsage(prog: []const u8) void {
         \\  rdf       --sel1 <sel> --sel2 <sel> --rmax <f> --bins <n>
         \\  hbonds    --dist-cutoff <f>  --angle-cutoff <f>
         \\  contacts  --scheme <closest|ca|closest_heavy>  --cutoff <f>
+        \\  pca/tica  --features <ca-dist|torsions|orient|coords> --lag <n> --components <n>
+        \\            --reversible | --non-reversible --reg <none|tikhonov|lw> --reg-val <f>
+        \\            --eps <f> --rel-eps --bessel --vamp-dim <n> --proj --csv-input
+        \\  msm       --features <kind> --lag <n> --clusters <n> --seed <n> --ck-lags <1,2,...>
+        \\            --reversible | --non-reversible --proj --csv-input
+        \\  maniprot  --reps <ca-dist,torsions,orient,coords> --lag <n> --knn <n>
+        \\            --max-pairwise <n> --no-omega --orient-ref <first|mean>
         \\
         \\Examples:
         \\  {s} rmsd traj.xtc --top top.pdb --ref 0 --select backbone
@@ -174,6 +233,10 @@ pub fn parseArgs(raw: []const []const u8) ParseArgsError!Args {
         if (std.mem.eql(u8, sub_str, "chi")) break :blk .chi;
         if (std.mem.eql(u8, sub_str, "summary")) break :blk .summary;
         if (std.mem.eql(u8, sub_str, "convert")) break :blk .convert;
+        if (std.mem.eql(u8, sub_str, "pca")) break :blk .pca;
+        if (std.mem.eql(u8, sub_str, "tica")) break :blk .tica;
+        if (std.mem.eql(u8, sub_str, "msm")) break :blk .msm;
+        if (std.mem.eql(u8, sub_str, "maniprot")) break :blk .maniprot;
         return ParseArgsError.UnknownSubcommand;
     };
 
@@ -264,6 +327,84 @@ pub fn parseArgs(raw: []const []const u8) ParseArgsError!Args {
             i += 1;
             if (i >= raw.len) return ParseArgsError.MissingValue;
             args.n_threads = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--features")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.features = raw[i];
+        } else if (std.mem.eql(u8, arg, "--reps")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.reps = raw[i];
+        } else if (std.mem.eql(u8, arg, "--lag")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.lag = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--components")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.n_components = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--clusters")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.n_clusters = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--seed")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.seed = std.fmt.parseInt(u64, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--reversible")) {
+            args.reversible = true;
+        } else if (std.mem.eql(u8, arg, "--non-reversible")) {
+            args.reversible = false;
+        } else if (std.mem.eql(u8, arg, "--reg")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.reg = raw[i];
+        } else if (std.mem.eql(u8, arg, "--reg-val")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.reg_val = std.fmt.parseFloat(f64, raw[i]) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--eps")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.eps = std.fmt.parseFloat(f64, raw[i]) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--rel-eps")) {
+            args.rel_eps = true;
+        } else if (std.mem.eql(u8, arg, "--bessel")) {
+            args.bessel = true;
+        } else if (std.mem.eql(u8, arg, "--vamp-dim")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.vamp_dim = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--knn")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.knn = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--max-pairwise")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.max_pairwise = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--min-sep")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.min_sep = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--no-omega")) {
+            args.include_omega = false;
+        } else if (std.mem.eql(u8, arg, "--orient-ref")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.orient_ref = raw[i];
+        } else if (std.mem.eql(u8, arg, "--ck-lags")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.ck_lags = raw[i];
+        } else if (std.mem.eql(u8, arg, "--max-iter")) {
+            i += 1;
+            if (i >= raw.len) return ParseArgsError.MissingValue;
+            args.max_iter = std.fmt.parseInt(usize, raw[i], 10) catch return ParseArgsError.InvalidNumber;
+        } else if (std.mem.eql(u8, arg, "--proj")) {
+            args.include_proj = true;
+        } else if (std.mem.eql(u8, arg, "--csv-input")) {
+            args.csv_input = true;
         } else if (std.mem.startsWith(u8, arg, "--")) {
             return ParseArgsError.UnknownFlag;
         } else {
