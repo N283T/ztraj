@@ -2,11 +2,28 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
 ### Added
-- `XtcReader.fromBytes`, `TrrReader.fromBytes` and `DcdReader.fromBytes` read a trajectory that is already in memory, with no `std.Io` and no file system (for WebAssembly in a browser, for example). The low-level `xdr.XtcReader` and `xdr.TrrReader` have the same entry point. File and memory input share one code path through `io.source.Source`
-- `XtcReader.skip()` passes a frame over without unpacking it, for the frames a stride or a start frame leaves out: an XTC frame says how many bytes it is, so a skipped frame costs a seek. The low-level `xdr.XtcReader.skipFrame()` does the work. A frame the data ends inside is still an error
+- Apple Metal GPU acceleration (`src/analysis/metal.zig`, `src/analysis/shaders.metal`) via self-contained `dlopen`/`objc_msgSend` runtime dispatch (zero build-time framework link flags; non-Apple-Silicon targets compile with `enabled = false`):
+  - Full double-single (`float2` hi+lo, Knuth TwoSum + FMA TwoProd) kernels for dense covariance `C0 = X^T X`, time-lagged covariances `(C00, C11, C01)` batched into a single command buffer, and ManiProt Gram matrix `G = X X^T` (with CPU f64 mean-centering and cancellation-guarded refinement for near-zero pairs)
+  - Achieves ~`1e-13`–`1e-15` relative error vs f64 CPU reference (avoiding rank flips and spurious `> 1.0` TICA eigenvalues observed with naive FP32 covariance on collinear CA-distance features such as `3tvj_I_R1.xtc` at `epsilon = 1e-6`)
+  - `--device auto|metal|cpu` CLI flag on `pca`, `tica`, and `maniprot` (wired through `PcaOptions`, `TicaOptions`, and `ManiprotOptions`). `--device auto` uses conservative crossover thresholds (`2.5e8` FLOPs) calibrated to account for cold MSL runtime compilation (~97 ms on Apple M5 Ultra)
+- #121 Dynamics analysis suite and formal invariants:
+  - Streaming online PCA, TICA (reversible & non-reversible), VAMP-2 scoring, and implied timescales (`src/analysis/tica.zig`, `src/analysis/linalg.zig`)
+  - Markov State Model (k-means++, reversible/non-reversible MLE, stationary distribution, transition matrix, MFPT, Chapman-Kolmogorov test) (`src/analysis/msm.zig`)
+  - ManiProt representation comparison (VAMP-2, kNN Jaccard `J_k`, Mantel Spearman) (`src/analysis/maniprot.zig`) and trajectory featurizer (`ca-dist`, `torsions`, `orient`, `coords`) (`src/analysis/features.zig`)
+  - Pure Lean 4 invariants (`proofs/DynamicsInvariants.lean`) and numerical oracle verification script (`scripts/verify_dynamics_oracle.py`)
+- #114 `XtcReader.fromBytes`, `TrrReader.fromBytes` and `DcdReader.fromBytes` read a trajectory that is already in memory, with no `std.Io` and no file system (for WebAssembly in a browser, for example). The low-level `xdr.XtcReader` and `xdr.TrrReader` have the same entry point. File and memory input share one code path through `io.source.Source`
+- #115 `XtcReader.skip()` passes a frame over without unpacking it, for the frames a stride or a start frame leaves out: an XTC frame says how many bytes it is, so a skipped frame costs a seek. The low-level `xdr.XtcReader.skipFrame()` does the work. A frame the data ends inside is still an error
+
+### Changed
+- #120 Consume trajectory/topology I/O (`xtc`, `trr`, `dcd`, `nc`, `gro`, `prmtop`, `xdr`, `source`, `types`, `element`) from `zbiokit-commons` and drop the `io_only` cycle workaround
+- #117 Skip heavy CI jobs on docs-only changes; #113 tolerate slow Zig mirrors and key the Zig cache on `build.zig.zon`; #116 trim `CLAUDE.md`
 
 ### Fixed
+- #121 `superpose.zig`: transpose quaternion-to-rotation matrix so `R * (mobile - c_mob)` maps mobile onto reference (eigenvector of `K` for `S = Ref^T * Mobile` encodes `R^T`)
+- #119 Backport bool-mask bitcast, Windows mmap free, and thread-pool join fixes
 - XTC, TRR and DCD readers: damaged or truncated input is refused with an error instead of crashing. Found by garbling and cutting test files: a run of small atoms at the end of an XTC frame wrote past the frame, the XTC bit decoder could read past its buffer, coordinate bounds and TRR/DCD header sizes overflowed or were used unchecked, and an atom count larger than the data could hold asked for gigabytes of buffers
 - XTC reader: packed integers are decoded with unsigned arithmetic as xdrfile does, so sizes close to 2^24 no longer go through a negative intermediate value
 - `XtcReader.open` and `TrrReader.open` closed the file twice when the frame buffer could not be allocated
