@@ -1765,7 +1765,8 @@ pub fn runPca(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         defer plan.deinit();
 
         const prefer_matrix = args.include_proj or (kind == .orient and orient_ref == .intrinsic_mean) or
-            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device);
+            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device) or
+            analysis.cuda.shouldUseCovDimOnly(plan.dim, args.device);
 
         if (!prefer_matrix) {
             var acc = try analysis.tica.OnlineCov.init(allocator, plan.dim);
@@ -1860,7 +1861,8 @@ pub fn runTica(io: std.Io, allocator: std.mem.Allocator, args: Args) !void {
         defer plan.deinit();
 
         const prefer_matrix = args.include_proj or (kind == .orient and orient_ref == .intrinsic_mean) or
-            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device);
+            analysis.metal.shouldUseCovDimOnly(plan.dim, args.device) or
+            analysis.cuda.shouldUseCovDimOnly(plan.dim, args.device);
 
         if (!prefer_matrix) {
             var acc = try analysis.tica.LaggedCovAccumulator.init(allocator, plan.dim, args.lag);

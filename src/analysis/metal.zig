@@ -23,11 +23,13 @@ const shader_source: [:0]const u8 = if (enabled) @embedFile("shaders.metal") els
 pub const DeviceMode = enum {
     auto,
     metal,
+    cuda,
     cpu,
 
     pub fn parse(s: []const u8) !DeviceMode {
         if (std.mem.eql(u8, s, "auto")) return .auto;
         if (std.mem.eql(u8, s, "metal")) return .metal;
+        if (std.mem.eql(u8, s, "cuda")) return .cuda;
         if (std.mem.eql(u8, s, "cpu")) return .cpu;
         return error.InvalidDevice;
     }
@@ -36,6 +38,7 @@ pub const DeviceMode = enum {
         return switch (self) {
             .auto => "auto",
             .metal => "metal",
+            .cuda => "cuda",
             .cpu => "cpu",
         };
     }
@@ -102,7 +105,7 @@ pub var auto_gram_min_n: usize = 128;
 pub fn shouldUseCov(n_frames: usize, dim: usize, mode: DeviceMode) bool {
     if (comptime !enabled) return false;
     return switch (mode) {
-        .cpu => false,
+        .cpu, .cuda => false,
         .metal => n_frames >= 2 and dim >= 1,
         .auto => {
             if (dim < auto_cov_min_dim or n_frames < 4) return false;
@@ -117,7 +120,7 @@ pub fn shouldUseCov(n_frames: usize, dim: usize, mode: DeviceMode) bool {
 pub fn shouldUseCovDimOnly(dim: usize, mode: DeviceMode) bool {
     if (comptime !enabled) return false;
     return switch (mode) {
-        .cpu => false,
+        .cpu, .cuda => false,
         .metal => dim >= 1,
         .auto => dim >= auto_cov_min_dim,
     };
@@ -126,7 +129,7 @@ pub fn shouldUseCovDimOnly(dim: usize, mode: DeviceMode) bool {
 pub fn shouldUseGram(n_frames: usize, dim: usize, mode: DeviceMode) bool {
     if (comptime !enabled) return false;
     return switch (mode) {
-        .cpu => false,
+        .cpu, .cuda => false,
         .metal => n_frames >= 2 and dim >= 1,
         .auto => {
             if (n_frames < auto_gram_min_n or dim < 16) return false;
