@@ -14,6 +14,7 @@ const std = @import("std");
 const linalg = @import("linalg.zig");
 const tica = @import("tica.zig");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 pub const RepresentationInput = struct {
     name: []const u8,
@@ -94,7 +95,7 @@ pub fn pairwiseDistances(
 }
 
 /// Compute upper-triangle Euclidean pairwise distances for row-major matrix X (n x d),
-/// optionally using Metal GPU Gram matrix G = Xc Xc^T.
+/// optionally using Metal or CUDA GPU Gram matrix G = Xc Xc^T.
 pub fn pairwiseDistancesWithDevice(
     allocator: std.mem.Allocator,
     data: []const f64,
@@ -102,6 +103,18 @@ pub fn pairwiseDistancesWithDevice(
     d: usize,
     device: metal.DeviceMode,
     ctx_opt: ?*const metal.Context,
+) ![]f64 {
+    return pairwiseDistancesWithContexts(allocator, data, n, d, device, ctx_opt, null);
+}
+
+pub fn pairwiseDistancesWithContexts(
+    allocator: std.mem.Allocator,
+    data: []const f64,
+    n: usize,
+    d: usize,
+    device: metal.DeviceMode,
+    ctx_opt: ?*const metal.Context,
+    cuda_ctx_opt: ?*const cuda.Context,
 ) ![]f64 {
     if (data.len != n * d) return error.DimensionMismatch;
 
@@ -129,6 +142,30 @@ pub fn pairwiseDistancesWithDevice(
         }
     } else if (device == .metal and !metal.enabled) {
         return error.MetalUnavailable;
+    } else if (cuda.shouldUseGram(n, d, device)) {
+        var diag: cuda.Diag = .{};
+        var owned_ctx: ?cuda.Context = null;
+        defer if (owned_ctx) |*c| c.deinit();
+
+        const ctx_ptr: ?*const cuda.Context = if (cuda_ctx_opt) |c| c else blk: {
+            if (cuda.Context.open(&diag)) |c| {
+                owned_ctx = c;
+                break :blk &owned_ctx.?;
+            } else |err| {
+                if (device == .cuda) return err;
+                break :blk null;
+            }
+        };
+
+        if (ctx_ptr) |ctx| {
+            if (ctx.computePairwiseDistances(allocator, data, n, d, &diag)) |dists| {
+                return dists;
+            } else |err| {
+                if (device == .cuda) return err;
+            }
+        }
+    } else if (device == .cuda and !cuda.enabled) {
+        return error.CudaUnavailable;
     }
 
     return pairwiseDistances(allocator, data, n, d);
@@ -269,20 +306,32 @@ pub fn compareRepresentations(
         if (kv.len > 0) allocator.free(kv);
     };
 
-    // Open a single Metal context once across all representations when any step qualifies.
+    // Open a single Metal or CUDA context once across all representations when any step qualifies.
     var metal_ctx_owned: ?metal.Context = null;
     defer if (metal_ctx_owned) |*c| c.deinit();
+    var cuda_ctx_owned: ?cuda.Context = null;
+    defer if (cuda_ctx_owned) |*c| c.deinit();
     if (opts.device != .cpu) {
         var need_metal = false;
+        var need_cuda = false;
         if (opts.device == .metal) {
             if (!metal.enabled) return error.MetalUnavailable;
             need_metal = true;
+        } else if (opts.device == .cuda) {
+            if (!cuda.enabled) return error.CudaUnavailable;
+            need_cuda = true;
         } else {
             for (reps) |rep| {
                 if (metal.shouldUseCov(n_frames -| opts.lag, rep.dim, opts.device) or
                     metal.shouldUseGram(n_sub, rep.dim, opts.device))
                 {
                     need_metal = true;
+                    break;
+                }
+                if (cuda.shouldUseCov(n_frames -| opts.lag, rep.dim, opts.device) or
+                    cuda.shouldUseGram(n_sub, rep.dim, opts.device))
+                {
+                    need_cuda = true;
                     break;
                 }
             }
@@ -294,9 +343,17 @@ pub fn compareRepresentations(
             } else |err| {
                 if (opts.device == .metal) return err;
             }
+        } else if (need_cuda) {
+            var diag: cuda.Diag = .{};
+            if (cuda.Context.open(&diag)) |ctx| {
+                cuda_ctx_owned = ctx;
+            } else |err| {
+                if (opts.device == .cuda) return err;
+            }
         }
     }
     const ctx_ptr: ?*const metal.Context = if (metal_ctx_owned) |*c| c else null;
+    const cuda_ctx_ptr: ?*const cuda.Context = if (cuda_ctx_owned) |*c| c else null;
 
     for (reps, 0..) |rep, ri| {
         if (rep.data.len != n_frames * rep.dim) return error.DimensionMismatch;
@@ -304,13 +361,13 @@ pub fn compareRepresentations(
         dims[ri] = rep.dim;
 
         // 1. VAMP-2 score via TICA/VAMP on full trajectory.
-        var t_res = try tica.fitTicaFromMatrixWithContext(allocator, rep.data, n_frames, rep.dim, .{
+        var t_res = try tica.fitTicaFromMatrixWithContexts(allocator, rep.data, n_frames, rep.dim, .{
             .lag = opts.lag,
             .reversible = opts.reversible,
             .epsilon = opts.epsilon,
             .vamp_dim = opts.vamp_dim,
             .device = opts.device,
-        }, ctx_ptr);
+        }, ctx_ptr, cuda_ctx_ptr);
         defer t_res.deinit();
         vamp2[ri] = t_res.vamp2;
         vamp2_nc[ri] = t_res.vamp2_nonconst;
@@ -324,7 +381,7 @@ pub fn compareRepresentations(
                 rep.data[src_t * rep.dim .. (src_t + 1) * rep.dim],
             );
         }
-        dist_vecs[ri] = try pairwiseDistancesWithDevice(allocator, sub_mat, n_sub, rep.dim, opts.device, ctx_ptr);
+        dist_vecs[ri] = try pairwiseDistancesWithContexts(allocator, sub_mat, n_sub, rep.dim, opts.device, ctx_ptr, cuda_ctx_ptr);
         knn_vecs[ri] = try knnFromPairwise(allocator, dist_vecs[ri], n_sub, k_eff);
     }
 

@@ -31,10 +31,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).module("zsasa");
 
+    const link_libc = target.result.os.tag == .macos or (target.result.os.tag == .linux and target.result.abi.isGnu());
+
     // Library module (exposed to package consumers via zig fetch)
     const mod = b.addModule("ztraj", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = link_libc,
         .imports = &.{
             .{ .name = "zbiokit_traj", .module = zbiokit_traj_mod },
             .{ .name = "zsasa", .module = zsasa_mod },
@@ -68,6 +71,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = link_libc,
             .imports = &.{
                 .{ .name = "ztraj", .module = mod },
                 .{ .name = "build_options", .module = options.createModule() },

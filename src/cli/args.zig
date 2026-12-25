@@ -178,12 +178,12 @@ pub fn printUsage(prog: []const u8) void {
         \\  pca/tica  --features <ca-dist|torsions|orient|coords> --lag <n> --components <n>
         \\            --reversible | --non-reversible --reg <none|tikhonov|lw> --reg-val <f>
         \\            --eps <f> --rel-eps --bessel --vamp-dim <n> --proj --csv-input
-        \\            --device <auto|metal|cpu>
+        \\            --device <auto|cuda|metal|cpu>
         \\  msm       --features <kind> --lag <n> --clusters <n> --seed <n> --ck-lags <1,2,...>
         \\            --reversible | --non-reversible --proj --csv-input
         \\  maniprot  --reps <ca-dist,torsions,orient,coords> --lag <n> --knn <n>
         \\            --max-pairwise <n> --no-omega --orient-ref <first|mean>
-        \\            --device <auto|metal|cpu>
+        \\            --device <auto|cuda|metal|cpu>
         \\
         \\Examples:
         \\  {s} rmsd traj.xtc --top top.pdb --ref 0 --select backbone

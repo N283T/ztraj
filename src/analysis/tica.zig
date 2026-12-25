@@ -8,6 +8,7 @@
 const std = @import("std");
 const linalg = @import("linalg.zig");
 const metal = @import("metal.zig");
+const cuda = @import("cuda.zig");
 
 /// Online single-pass accumulator for mean and sample covariance C(0).
 pub const OnlineCov = struct {
@@ -476,6 +477,23 @@ pub fn fitPcaFromMatrixWithOptions(
         }
     } else if (opts.device == .metal and !metal.enabled) {
         return error.MetalUnavailable;
+    } else if (cuda.shouldUseCov(n_frames, dim, opts.device)) {
+        var diag: cuda.Diag = .{};
+        if (cuda.Context.open(&diag)) |ctx_val| {
+            var ctx = ctx_val;
+            defer ctx.deinit();
+            if (ctx.computeCovariance(allocator, data, n_frames, dim, opts.bessel, &diag)) |gpu| {
+                defer allocator.free(gpu.mean);
+                defer allocator.free(gpu.cov);
+                return fitPcaFromMeanAndCov(allocator, gpu.mean, gpu.cov, dim, n_frames, opts.n_components);
+            } else |err| {
+                if (opts.device == .cuda) return err;
+            }
+        } else |err| {
+            if (opts.device == .cuda) return err;
+        }
+    } else if (opts.device == .cuda and !cuda.enabled) {
+        return error.CudaUnavailable;
     }
 
     var acc = try OnlineCov.init(allocator, dim);
@@ -693,6 +711,19 @@ pub fn fitTicaFromMatrixWithContext(
     opts: TicaOptions,
     ctx_opt: ?*const metal.Context,
 ) !TicaResult {
+    return fitTicaFromMatrixWithContexts(allocator, data, n_frames, dim, opts, ctx_opt, null);
+}
+
+/// Fit TICA from a dense row-major matrix X (n_frames x dim), optionally reusing a Metal or CUDA context.
+pub fn fitTicaFromMatrixWithContexts(
+    allocator: std.mem.Allocator,
+    data: []const f64,
+    n_frames: usize,
+    dim: usize,
+    opts: TicaOptions,
+    ctx_opt: ?*const metal.Context,
+    cuda_ctx_opt: ?*const cuda.Context,
+) !TicaResult {
     if (data.len != n_frames * dim) return error.DimensionMismatch;
     if (n_frames <= opts.lag + 1) return error.TooFewFrames;
 
@@ -732,6 +763,42 @@ pub fn fitTicaFromMatrixWithContext(
         }
     } else if (opts.device == .metal and !metal.enabled) {
         return error.MetalUnavailable;
+    } else if (cuda.shouldUseCov(n_frames - opts.lag, dim, opts.device)) {
+        var diag: cuda.Diag = .{};
+        var owned_ctx: ?cuda.Context = null;
+        defer if (owned_ctx) |*c| c.deinit();
+
+        const ctx_ptr: ?*const cuda.Context = if (cuda_ctx_opt) |c| c else blk: {
+            if (cuda.Context.open(&diag)) |c| {
+                owned_ctx = c;
+                break :blk &owned_ctx.?;
+            } else |err| {
+                if (opts.device == .cuda) return err;
+                break :blk null;
+            }
+        };
+
+        if (ctx_ptr) |ctx| {
+            if (ctx.computeLaggedCov(allocator, data, n_frames, dim, opts.lag, opts.reversible, opts.bessel, &diag)) |gpu| {
+                var cov = CovSummary{
+                    .dim = dim,
+                    .pair_count = gpu.pair_count,
+                    .reversible = opts.reversible,
+                    .mean0 = gpu.mean0,
+                    .mean1 = gpu.mean1,
+                    .c00 = gpu.c00,
+                    .c11 = gpu.c11,
+                    .c01 = gpu.c01,
+                    .allocator = allocator,
+                };
+                defer cov.deinit();
+                return fitTicaFromCov(allocator, &cov, opts);
+            } else |err| {
+                if (opts.device == .cuda) return err;
+            }
+        }
+    } else if (opts.device == .cuda and !cuda.enabled) {
+        return error.CudaUnavailable;
     }
 
     var acc = try LaggedCovAccumulator.init(allocator, dim, opts.lag);

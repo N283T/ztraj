@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
             cli_args.ParseArgsError.UnknownFlag => std.debug.print("error: unknown flag in arguments\n", .{}),
             cli_args.ParseArgsError.MissingValue => std.debug.print("error: flag requires a value\n", .{}),
             cli_args.ParseArgsError.InvalidFormat => std.debug.print("error: invalid --format (use json, csv, or tsv)\n", .{}),
-            cli_args.ParseArgsError.InvalidDevice => std.debug.print("error: invalid --device (use auto, metal, or cpu)\n", .{}),
+            cli_args.ParseArgsError.InvalidDevice => std.debug.print("error: invalid --device (use auto, cuda, metal, or cpu)\n", .{}),
             cli_args.ParseArgsError.InvalidNumber => std.debug.print("error: invalid numeric argument\n", .{}),
         }
         cli_args.printUsage(raw_args[0]);
